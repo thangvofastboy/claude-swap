@@ -773,7 +773,7 @@ export function importConfig(home, cfg) {
     const pct = v => typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 100
     const picked = {}
     if (typeof a.enabled === 'boolean') picked.enabled = a.enabled
-    if (typeof a.autoReturn === 'boolean') picked.autoReturn = a.autoReturn
+    for (const k of ['autoReturn', 'confirm', 'guard', 'risk']) if (typeof a[k] === 'boolean') picked[k] = a[k]
     if (pct(a.threshold)) picked.threshold = a.threshold
     if (pct(a.safeguardThreshold)) picked.safeguardThreshold = a.safeguardThreshold
     if (a.pool === null || typeof a.pool === 'string') picked.pool = a.pool
@@ -1905,6 +1905,7 @@ export function loadAutoSwitchConfig(home) {
         forecast: typeof parsed.forecast === 'number' && parsed.forecast > 0 ? parsed.forecast : null,
         confirm: parsed.confirm === true,
         guard: parsed.guard !== false,
+        risk: parsed.risk !== false,
         safeguardThreshold:
           typeof parsed.safeguardThreshold === 'number'
             ? parsed.safeguardThreshold
@@ -1925,6 +1926,7 @@ export function loadAutoSwitchConfig(home) {
     forecast: null,
     confirm: false,
     guard: true,
+    risk: true,
     safeguardThreshold: 85,
   }
 }
@@ -5149,6 +5151,7 @@ const SETTINGS = [
     (h, v) => patchAuto(h, { forecast: Number(v) === 0 || v === 'off' || v === '' ? null : minutesSetting(v) })],
   ['auto.confirm', 'bool', 'Hỏi xác nhận trước mỗi lần tự đổi profile', h => loadAutoSwitchConfig(h).confirm, (h, v) => patchAuto(h, { confirm: onOff(v) })],
   ['swap.guard', 'bool', 'Chặn đổi tay và cảnh báo khi phiên khác dùng cùng profile (tắt: đổi luôn, không cảnh báo)', h => loadAutoSwitchConfig(h).guard, (h, v) => patchAuto(h, { guard: onOff(v) })],
+  ['swap.risk', 'bool', 'Chặn đổi tay sang profile gần hết quota (5h/7d ≥ 80%) hoặc không có token (tắt: đổi luôn)', h => loadAutoSwitchConfig(h).risk, (h, v) => patchAuto(h, { risk: onOff(v) })],
   ['auto.return', 'bool', 'Tự quay về profile chính khi nó hồi quota', h => loadAutoSwitchConfig(h).autoReturn, (h, v) => patchAuto(h, { autoReturn: onOff(v) })],
   ['auto.primary', 'profile', 'Profile chính để quay về', h => loadAutoSwitchConfig(h).primaryProfile || '', (h, v) => patchAuto(h, { primaryProfile: profileSetting(h, v) })],
   ['auto.pool', 'text', 'Chỉ chuyển trong nhóm có tag này (trống = tất cả)', h => loadAutoSwitchConfig(h).pool || '',
@@ -5205,7 +5208,7 @@ export function formatSettings(home) {
 const SETTING_SGR = '38;5;173'
 // Single-codepoint emoji only: a VS16 one (⚙️, ↩️, 🏷️) is drawn one cell wide by some terminals and breaks the columns.
 const SETTING_ICONS = {
-  'auto.enabled': '🤖', 'auto.threshold': '🎯', 'auto.safeguard': '🚧', 'auto.step': '🔂', 'auto.forecast': '🔮', 'auto.confirm': '🙋', 'swap.guard': '🔒', 'auto.return': '🔁', 'auto.primary': '⭐',
+  'auto.enabled': '🤖', 'auto.threshold': '🎯', 'auto.safeguard': '🚧', 'auto.step': '🔂', 'auto.forecast': '🔮', 'auto.confirm': '🙋', 'swap.guard': '🔒', 'swap.risk': '🛑', 'auto.return': '🔁', 'auto.primary': '⭐',
   'auto.pool': '👥', 'auto.order': '🔢', balance: '🔄', statusline: '📊', notify: '🔔', mask: '🙈', 'repair.auto': '🔧', 'update.auto': '⬆', lang: '🌐',
 }
 
@@ -5704,8 +5707,8 @@ async function runCliInner(argv, home) {
         if (busy.length && !force) {
           throw new SwapError(`${busy.length} phiên khác đang dùng '${from}' trong ${PRESENCE_MIN} phút qua. Đổi tài khoản lúc này khiến các phiên đó dùng sai tài khoản. Chạy việc dài bằng /profile run, hoặc thêm --force để vẫn chuyển.`)
         }
-        const risk = picked || isProject || force ? '' : swapRisk(home, name)
-        if (risk) throw new SwapError(`'${name}': ${risk}. Dùng /profile swap ${name} --force để vẫn chuyển.`)
+        const risk = picked || isProject || force || !loadAutoSwitchConfig(home).risk ? '' : swapRisk(home, name)
+        if (risk) throw new SwapError(`'${name}': ${risk}. Dùng /profile swap ${name} --force để vẫn chuyển (tắt hẳn: /profile settings set swap.risk off).`)
         const unsaved = force || isProject || isolatedSession(home) ? '' : unsavedLogin(home)
         if (unsaved) {
           const saved = autoProfileName(home, unsaved)

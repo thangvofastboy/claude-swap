@@ -1708,6 +1708,7 @@ export function renderDashboardHtml() {
       'auto.forecast': 'Dựa vào tốc độ tiêu thụ gần đây: nếu dự báo sẽ chạm ngưỡng trong N phút tới thì chuyển luôn, không đợi chạm. Số liệu cũ hơn 20 phút bị bỏ qua. 0 = tắt.',
       'auto.confirm': 'Mỗi lần auto-switch định đổi profile, Claude Code hỏi Có/Không trước. Chọn Không thì lần đổi đó được hoãn 15 phút.',
       'swap.guard': 'Đổi tài khoản áp dụng cho mọi session Claude trên máy. Khi bật: nếu session khác vừa dùng profile hiện tại trong 15 phút qua, lệnh đổi tay bị chặn (cần --force) và có cảnh báo. Tắt: đổi luôn. Auto-switch thì luôn đợi.',
+      'swap.risk': 'Khi bật: lệnh đổi tay sang profile có quota 5 giờ hoặc 7 ngày từ 80% trở lên (chưa tới giờ reset) hoặc không có token đăng nhập bị chặn (cần --force). Tắt: đổi luôn. Không ảnh hưởng auto-switch.',
       'auto.return': 'Đang ở profile khác mà profile chính (auto.primary) đã hồi quota 5 giờ thì tự quay về profile chính.',
       'auto.primary': 'Profile "nhà" mà auto.return quay về. Để trống = tự động.',
       'auto.pool': 'Khi tự chuyển, chỉ chọn trong các profile mang tag này (gắn tag ở tab Tính năng). Trống hoặc "all" = mọi profile.',

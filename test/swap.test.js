@@ -1514,6 +1514,11 @@ describe('swap.js core functionality', () => {
     assert.match(swapRisk(tmpHome, 'two'), /90%/)
     assert.equal(await runCli(['swap', 'two'], tmpHome), 1)
     assert.equal(currentProfile(tmpHome), 'one')
+    setSetting(tmpHome, 'swap.risk', 'off') // the refusal can be turned off
+    assert.equal(await runCli(['swap', 'two'], tmpHome), 0)
+    setSetting(tmpHome, 'swap.risk', 'on')
+    assert.equal(await runCli(['swap', 'one'], tmpHome), 0)
+    assert.equal(await runCli(['swap', 'two'], tmpHome), 1)
     assert.equal(await runCli(['swap', 'two', '--force'], tmpHome), 0)
     assert.equal(await runCli(['swap'], tmpHome), 0) // picks a profile other than the current one
     assert.notEqual(currentProfile(tmpHome), 'two')
@@ -1862,12 +1867,14 @@ describe('swap.js core functionality', () => {
     })
     const rows = profileListReport(tmpHome, false, null, { sort: '5h' }).split('\n').slice(2)
     assert.match(rows[0], /known/)
-    importConfig(tmpHome, { autoSwitch: { enabled: 'yes', threshold: 'high', pool: 5, autoReturn: true } })
+    importConfig(tmpHome, { autoSwitch: { enabled: 'yes', threshold: 'high', pool: 5, autoReturn: true, risk: false, guard: 'no' } })
     const cfg = JSON.parse(fs.readFileSync(path.join(tmpHome, '.config', 'claude-cli-profiles', '.auto-switch.json'), 'utf-8'))
     assert.equal(typeof cfg.enabled, 'boolean')
     assert.equal(typeof cfg.threshold, 'number')
     assert.ok(cfg.pool === null || typeof cfg.pool === 'string')
     assert.equal(cfg.autoReturn, true)
+    assert.equal(cfg.risk, false)
+    assert.notEqual(cfg.guard, 'no')
   })
 
   test('notes, tags and aliases imported from a file cannot carry terminal escapes', async () => {
