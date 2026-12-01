@@ -199,6 +199,7 @@ This part is a bit more serious, because typos in commands aren't fun.
 | `/profile upgrade` | Pull the latest version and reload it, no restart needed |
 | `/profile <name> current` | This session only: swaps nothing, answers with the `run <name>` command for an isolated session; other sessions untouched (`/profile <name>` still switches all) |
 | `/profile settings set update.auto on\|off` | Auto-update the plugin when Claude opens, every 6h (default on) |
+| `/profile settings set swap.risk on\|off` | Refuse (default) or allow a manual swap to a profile near its quota limit / without a token, no `--force` needed |
 | `/profile disable <name>` | Send a profile on leave: auto-switch won't wake it up |
 | `/profile enable <name>` | Leave is over, back into the auto-switch rotation |
 | `/profile disabled [--json]` | Who's on leave |
@@ -361,6 +362,14 @@ Skills, agents, plugins, settings and memory live in `~/.claude/` and **belong t
 - Webhook URLs (which carry a Telegram bot token or a Discord/Slack secret) are stored in full, but the dashboard only shows the domain. Type a new URL to change one; leave the field empty to keep it.
 - A corrupt profile reports "invalid JSON" instead of quoting the file in the error, so no token fragment ends up in your terminal.
 - `.bak` copies are created `0600` from the very first byte, with no window for anyone else to peek.
+
+---
+
+## 🆕 What's new in 0.11
+
+| Version | Highlights |
+| --- | --- |
+| **0.11.0** | `swap.risk` setting (default on): turned off, `/profile swap` to a profile near its quota limit or without a token needs no `--force`; `import-config` keeps `auto.confirm`, `swap.guard`, `swap.risk`. |
 
 ---
 

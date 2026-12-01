@@ -199,6 +199,7 @@ Phần này nghiêm túc hơn một chút, vì gõ sai lệnh thì không vui.
 | `/profile upgrade` | Kéo bản mới nhất về và tự nạp lại, khỏi khởi động lại Claude Code |
 | `/profile <tên> current` | Chỉ phiên này: không đổi gì, trả lệnh `run <tên>` để mở session cô lập; các session khác giữ nguyên (`/profile <tên>` vẫn đổi tất cả) |
 | `/profile settings set update.auto on\|off` | Tự cập nhật plugin khi mở Claude, 6 giờ một lần (mặc định bật) |
+| `/profile settings set swap.risk on\|off` | Chặn (mặc định) hoặc cho phép đổi tay sang profile gần hết quota / không có token mà không cần `--force` |
 | `/profile disable <tên>` | Cho profile nghỉ phép: auto-switch sẽ không gọi nó dậy |
 | `/profile enable <tên>` | Hết phép, quay lại vòng xoay auto-switch |
 | `/profile disabled [--json]` | Ai đang nghỉ phép |
@@ -361,6 +362,14 @@ Skill, agent, plugin, settings và memory nằm trong `~/.claude/` nên **không
 - URL webhook (thứ chứa bot token Telegram hay secret của Discord/Slack) được lưu đầy đủ, nhưng dashboard chỉ hiện phần domain. Muốn đổi thì gõ URL mới, để trống là giữ nguyên.
 - File profile bị hỏng sẽ báo "JSON không hợp lệ" chứ không trích nội dung file vào thông báo lỗi, nên không có mẩu token nào lọt ra terminal.
 - Bản `.bak` được tạo với quyền `0600` ngay từ đầu, không có khoảnh khắc nào để người khác đọc trộm.
+
+---
+
+## 🆕 Có gì mới ở dòng 0.11
+
+| Bản | Điểm chính |
+| --- | --- |
+| **0.11.0** | Setting `swap.risk` (mặc định bật): tắt đi thì `/profile swap` sang profile gần hết quota hoặc không có token không cần `--force`; `import-config` giữ lại `auto.confirm`, `swap.guard`, `swap.risk`. |
 
 ---
 
