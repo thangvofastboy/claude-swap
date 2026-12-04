@@ -100,6 +100,10 @@ import {
   syncSessionBack,
   sessionDir,
   profilePath,
+  featureItems,
+  sharesLiveGrant,
+  loginState,
+  credentialsInfo,
   upgradePlugin,
   loadBalanceConfig,
   saveBalanceConfig,
@@ -1475,8 +1479,23 @@ describe('swap.js core functionality', () => {
       'rs|rs_a@example.com': { limits: [['5 giờ', 10, '', new Date(Date.now() + 90 * 60000 + 30000).toISOString()], ['7 ngày', 20, '', new Date(Date.now() + 2 * 86400000 + 5 * 3600000).toISOString()]] },
     })
     const out = profileListReport(tmpHome, false)
-    assert.match(out, /RESET 5H {2}7D {15}  RESET 7D/)
-    assert.match(out, /1h\d\dm .*2d\dh/)
+    assert.match(out, /5h .* 10% .*⏳1h\d\dm → \d\d:\d\d .*│ 7d .* 20% .*⏳2d\dh → \d\d\/\d\d \d\d:\d\d/)
+  })
+
+  test('list: plan and refresh-token badges, a lapsed window reads as reset, a logged-out profile gets ⚫', () => {
+    login(tmpHome, 'pl_a', 'tok-a')
+    fs.writeFileSync(path.join(tmpHome, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-a', refreshToken: 'r', subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x', refreshTokenExpiresAt: Date.now() + 3 * 86400000 + 3600000 } }))
+    saveProfile(tmpHome, 'pl')
+    login(tmpHome, 'pl_b', 'tok-b')
+    fs.writeFileSync(path.join(tmpHome, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: null, refreshToken: null } }))
+    saveProfile(tmpHome, 'gone')
+    writeFreshCache(path.join(tmpHome, '.config', 'claude-cli-profiles', '.usage-cache.json'), {
+      'pl|pl_a@example.com': { limits: [['5 giờ', 70, '', new Date(Date.now() - 60000).toISOString()], ['7 ngày', 20, '', new Date(Date.now() + 86400000).toISOString()], ['7 ngày Fable', 40, '', new Date(Date.now() + 86400000).toISOString()]] },
+    })
+    const out = profileListReport(tmpHome, false)
+    assert.match(out, /pl .*◆ Max 20x .*🔑 refresh token còn 3 ngày/)
+    assert.match(out, /5h .*đã reset .*│ 7d .* 20% .*│ Fable .* 40% /)
+    assert.match(out, /⚫ gone .*⛔ cần đăng nhập lại/)
   })
 
   test('list sorts and filters, and new --alias sets the alias', async () => {
@@ -1590,6 +1609,77 @@ describe('swap.js core functionality', () => {
     assert.equal(profileNote(tmpHome, 'nt'), 'cho project Y')
     assert.equal(await runCli(['note', '--clear', 'nt'], tmpHome), 0)
     assert.equal(profileNote(tmpHome, 'nt'), '')
+  })
+
+  test('logout guards: a logged-out or foreign token never overwrites a saved one; a stray token goes home', async () => {
+    const creds = o => fs.writeFileSync(path.join(tmpHome, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: o }))
+    const saved = n => credentialsInfo(JSON.parse(fs.readFileSync(profilePath(tmpHome, n), 'utf-8')).credentials)
+    login(tmpHome, 'lg_a', 'tok-a')
+    creds({ accessToken: 'tok-a', refreshToken: 'rt-a', accountUuid: 'uuid-lg_a' })
+    assert.equal(await runCli(['new', 'la'], tmpHome), 0)
+    // Claude Code logged out (null tokens): a re-save keeps the token that may still renew
+    creds({ accessToken: null, refreshToken: null, accountUuid: 'uuid-lg_a' })
+    assert.equal(await runCli(['save', 'la', '--force'], tmpHome), 0)
+    assert.equal(saved('la').refreshToken, 'rt-a')
+    login(tmpHome, 'lg_b', 'tok-b')
+    creds({ accessToken: 'tok-b', refreshToken: 'rt-b', accountUuid: 'uuid-lg_b' })
+    assert.equal(await runCli(['new', 'lb'], tmpHome), 0)
+    // an old process still on lg_a refreshed lg_a's token into the file while .claude.json names lg_b
+    creds({ accessToken: 'tok-a2', refreshToken: 'rt-a2', accountUuid: 'uuid-lg_a' })
+    assert.equal(await runCli(['save', 'lb', '--force'], tmpHome), 0)
+    assert.equal(saved('lb').refreshToken, 'rt-b') // never filed under lg_b
+    assert.equal(sharesLiveGrant(tmpHome, 'la'), true) // the stray live token is lg_a's: no second Claude Code on it
+    assert.equal(await runCli(['swap', 'la', '--force'], tmpHome), 0)
+    assert.equal(saved('la').refreshToken, 'rt-a2') // the rotated token went to its own profile and is live now
+    assert.equal(saved('lb').refreshToken, 'rt-b')
+    assert.equal(credentialsInfo(fs.readFileSync(path.join(tmpHome, '.claude', '.credentials.json'), 'utf-8')).refreshToken, 'rt-a2')
+    // `run`/`repair` must not share the live refresh token
+    assert.equal(sharesLiveGrant(tmpHome, 'la'), true)
+    assert.equal(sharesLiveGrant(tmpHome, 'lb'), false)
+    assert.equal(await runCli(['run', 'la'], tmpHome), 1)
+  })
+
+  test('loginState: a refresh token past its own expiry cannot renew', () => {
+    login(tmpHome, 'rx_a', 'tok-a')
+    fs.writeFileSync(path.join(tmpHome, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'x', refreshToken: 'r', expiresAt: Date.now() - 1000, refreshTokenExpiresAt: Date.now() - 1000 } }))
+    saveProfile(tmpHome, 'rx')
+    // the current profile's saved copy is not renewed between swaps: the live login may well be fine
+    assert.equal(loginState(tmpHome, 'rx'), 'expired')
+    setCurrent(tmpHome, null)
+    assert.equal(loginState(tmpHome, 'rx'), 'no_token')
+    fs.writeFileSync(path.join(tmpHome, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'x', refreshToken: 'r', expiresAt: Date.now() - 1000, refreshTokenExpiresAt: Date.now() + 86400000 } }))
+    saveProfile(tmpHome, 'rx', true)
+    assert.equal(loginState(tmpHome, 'rx'), 'expired')
+  })
+
+  test('api-key attaches, masks and removes a key; the current profile updates the live login too', async () => {
+    login(tmpHome, 'ak_a', 'tok-a')
+    assert.equal(await runCli(['new', 'ak'], tmpHome), 0)
+    assert.equal(await runCli(['api-key', 'ak', 'not-a-key'], tmpHome), 1)
+    assert.equal(await runCli(['api-key', 'sk-ant-api03-X', 'ak'], tmpHome), 1) // key first: refused, never echoed
+    assert.equal(await runCli(['api-key', 'ak', 'sk-ant-api03-SECRET1234'], tmpHome), 0)
+    const prof = () => JSON.parse(fs.readFileSync(profilePath(tmpHome, 'ak'), 'utf-8'))
+    const live = () => JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude.json'), 'utf-8'))
+    assert.equal(prof().claude_json.primaryApiKey, 'sk-ant-api03-SECRET1234')
+    assert.ok(prof().claude_json.oauthAccount) // the OAuth login stays
+    assert.equal(live().primaryApiKey, 'sk-ant-api03-SECRET1234')
+    assert.equal(await runCli(['save', 'ak', '--force'], tmpHome), 0) // a re-save keeps it
+    assert.equal(prof().claude_json.primaryApiKey, 'sk-ant-api03-SECRET1234')
+    const items = featureItems(tmpHome).find(f => f.key === 'api-key').items
+    assert.deepEqual(items, [{ text: 'ak: sk-ant-api…1234', remove: ['api-key', 'ak', '--remove'] }])
+    assert.equal(await runCli(items[0].remove, tmpHome), 0)
+    assert.equal(prof().claude_json.primaryApiKey, undefined)
+    assert.equal(live().primaryApiKey, undefined)
+  })
+
+  test('api-key will not empty a key-only profile; secure toggles swap.risk', async () => {
+    assert.equal(await runCli(['add-token', 'sk-ant-api03-ONLY', 'konly'], tmpHome), 0)
+    assert.equal(await runCli(['api-key', 'konly', '--remove'], tmpHome), 1)
+    assert.equal(await runCli(['secure', 'off'], tmpHome), 0)
+    assert.equal(loadAutoSwitchConfig(tmpHome).risk, false)
+    assert.equal(await runCli(['secure', 'on'], tmpHome), 0)
+    assert.equal(loadAutoSwitchConfig(tmpHome).risk, true)
+    assert.equal(await runCli(['secure', 'maybe'], tmpHome), 1)
   })
 
   test('delete keeps a trash copy that restore brings back; the only copy of a login needs --force', async () => {
@@ -2060,13 +2150,13 @@ describe('swap.js core functionality', () => {
     // the list flags the stale row, and still finds its numbers with emails masked
     setMasking(tmpHome, true)
     const list = profileListReport(tmpHome, false, 'vi')
-    assert.match(list, /st-two .* 31% .*⚠ token đã hết hạn/)
+    assert.match(list, /st-two .*⚠ token đã hết hạn\n.* 31% /)
 
     // a profile without an OAuth token: the refresh replaces the old note, so `list` and `usage` agree
     const prof = path.join(tmpHome, '.config', 'claude-cli-profiles', 'st-two.json')
     fs.writeFileSync(prof, JSON.stringify({ ...JSON.parse(fs.readFileSync(prof, 'utf-8')), credentials: '{}' }))
     await refreshUsage(tmpHome, ['st-two'])
-    assert.match(profileListReport(tmpHome, false, 'vi'), /st-two .*⚠ không có token OAuth/)
+    assert.match(profileListReport(tmpHome, false, 'vi'), /⚫ st-two .*⛔ cần đăng nhập lại/)
 
     assert.equal(sparkline([0, 50, 100, 200, -5]), '▁▅██▁')
   })
@@ -2968,6 +3058,17 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     assert.match(raw, /^HTTP\/1\.1 400/)
     assert.equal((await fetch(`${dash.url}/api/data`, { headers: auth })).status, 200)
     assert.match((await runSwapCli(tmpHome, ['webhook', 'set', 'telegram', 'https://x'])).output, /không được phép/)
+    // the dashboard's API key card: the key travels on stdin (--password-stdin), never argv
+    const keyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-key-'))
+    try {
+      login(keyHome, 'wk_a', 'tok-a')
+      saveProfile(keyHome, 'wk')
+      assert.equal((await runSwapCli(keyHome, ['api-key', 'wk'], 'sk-ant-api03-WEBKEY')).code, 0)
+      assert.equal(JSON.parse(fs.readFileSync(profilePath(keyHome, 'wk'), 'utf-8')).claude_json.primaryApiKey, 'sk-ant-api03-WEBKEY')
+      assert.match((await runSwapCli(keyHome, ['api-key', 'wk', 'sk-ant-api03-ARGV'])).output, /ô mật khẩu/)
+    } finally {
+      fs.rmSync(keyHome, { recursive: true, force: true })
+    }
     await assert.rejects(pickPath('nope'), /không hợp lệ/)
     const badPick = await fetch(`${dash.url}/api/action`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify({ action: 'pick_path', mode: 'nope' }) })
     assert.notEqual(badPick.status, 200)

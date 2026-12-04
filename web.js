@@ -37,6 +37,9 @@ import {
   maskEmail,
   maskUrl,
   quotaSnapshot,
+  profileWindows,
+  profilePlan,
+  loginState,
   spawnDetached,
   loadSwapHistory,
   loadUsageHistory,
@@ -57,7 +60,7 @@ const SWAP_JS = fileURLToPath(new URL('./swap.js', import.meta.url))
 // subcommands the "All features" tab may run; interactive ones (run, pick, web, login) stay CLI-only
 const WEB_CLI = new Set([
   'list', 'current', 'usage', 'swap', 'new', 'save', 'rename', 'delete', 'import', 'folder', 'version', 'upgrade',
-  'dedupe', 'note', 'restore', 'export-config', 'verify',
+  'dedupe', 'note', 'restore', 'export-config', 'verify', 'api-key', 'secure',
   'alias', 'unalias', 'aliases', 'tag', 'untag', 'tags', 'disable', 'enable', 'disabled',
   'auto', 'balance', 'forecast', 'cooldown', 'doctor', 'cleanup', 'temp', 'untemp',
   'bind', 'unbind', 'bind-branch', 'unbind-branch', 'branch-bindings',
@@ -76,6 +79,8 @@ export function runSwapCli(home, args, password = '') {
   }
   // a webhook URL is a secret: it would sit on the child's argv, where `ps` shows it
   if (args[0] === 'webhook' && args.filter(a => a !== '--no-color')[1] === 'set') return Promise.resolve({ code: 1, output: 'Lệnh không được phép: webhook set' })
+  // an API key likewise: it comes only through the password field (stdin)
+  if (args[0] === 'api-key' && args.some(a => a.startsWith('sk-'))) return Promise.resolve({ code: 1, output: 'API key chỉ được gửi qua ô mật khẩu.' })
   const argv = [SWAP_JS, ...args, '--no-color']
   if (password) argv.push('--password-stdin')
   const env = { ...process.env }
@@ -203,6 +208,7 @@ export function getDashboardData(home = os.homedir()) {
     const email = masking ? maskEmail(rawEmail, true) : rawEmail
     const tags = getProfileTags(home, name)
     const quota = quotaSnapshot(home, cache, name)
+    const plan = profilePlan(home, name)
     const cooldownSec = quota.resetAt ? Math.max(0, Math.round((quota.resetAt - now) / 1000)) : 0
 
     const aliasList = Object.entries(aliases)
@@ -221,6 +227,11 @@ export function getDashboardData(home = os.homedir()) {
       quota7d: quota.util7d,
       cooldownSec,
       rateLimited: quota.rateLimited,
+      ...profileWindows(home, cache, name), // windows (5h, 7d, Fable…) with reset times, and the last failure note
+      plan: plan?.label || null,
+      // the current profile's saved copy is only re-saved at a swap: its refresh-token age says nothing
+      rtDays: name !== cur && plan?.rtDays !== undefined ? plan.rtDays : null,
+      login: loginState(home, name),
     }
   })
 
@@ -394,6 +405,13 @@ export function renderDashboardHtml() {
     .fill-yellow { background: linear-gradient(90deg, #d97706, #fbbf24); }
     .fill-orange { background: linear-gradient(90deg, #ea580c, #fb923c); }
     .fill-red { background: linear-gradient(90deg, #dc2626, #f87171); }
+    .win-reset { font-size: 0.7rem; line-height: 1.3; color: var(--accent-soft); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .quota-item.is-lapsed { opacity: 0.55; }
+    .quota-item.is-lapsed .win-reset { color: var(--text-dim); }
+    .badge-red { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
+    .badge-yellow { background: rgba(245, 158, 11, 0.12); color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
+    .badge-blue { background: rgba(56, 189, 248, 0.1); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
+    .pc-flags { display: flex; gap: 5px; flex-wrap: wrap; }
     .cooldown-text { grid-column: 1 / -1; font-size: 0.76rem; color: var(--accent-soft); display: flex; align-items: center; gap: 5px; }
     .profile-actions { display: flex; gap: 6px; align-items: center; margin-top: auto; }
     .profile-actions .spacer { flex: 1; }
@@ -1080,7 +1098,7 @@ export function renderDashboardHtml() {
       const old = new Map([...container.children].map(c => [c.dataset.name, c]));
       const now = Date.now();
       appData.profiles.forEach((p, i) => {
-        const key = JSON.stringify([p.name, p.active, p.email, p.note, p.tags, p.aliases, p.disabled, p.quota5h === null, p.quota7d === null, p.cooldownSec > 0]);
+        const key = JSON.stringify([p.name, p.active, p.email, p.note, p.tags, p.aliases, p.disabled, p.quota5h === null, p.quota7d === null, p.cooldownSec > 0, (p.windows || []).map(w => w.key + (w.lapsed ? '~' : '')), p.plan, p.login, p.rtDays, p.usageNote]);
         let card = old.get(p.name);
         old.delete(p.name);
         if (!card || card.dataset.key !== key) {
@@ -1103,19 +1121,36 @@ export function renderDashboardHtml() {
 
     // the numbers of a card; a new bar starts at 0 and grows on the next frame
     function updateCard(card, p) {
-      [[p.quota5h, false], [p.quota7d, true]].forEach(([q, is7d]) => {
-        const item = card.querySelector(is7d ? '[data-q="7d"]' : '[data-q="5h"]');
-        if (!item || q === null) return;
-        const val = Math.round(q);
-        item.querySelector('.quota-val').textContent = val + '%';
+      (p.windows || []).forEach(w => {
+        const item = [...card.querySelectorAll('.quota-item')].find(el => el.dataset.q === w.key);
+        if (!item) return;
+        const val = w.lapsed ? 0 : w.pct;
+        item.querySelector('.quota-val').textContent = w.lapsed ? '–' : val + '%';
         const fill = item.querySelector('.progress-bar-fill');
-        fill.className = fillClass(val, is7d);
+        fill.className = fillClass(val, w.key !== '5h');
         requestAnimationFrame(() => { fill.style.width = val + '%'; });
+        const r = item.querySelector('.win-reset');
+        r.dataset.at = w.resetAt && !w.lapsed ? String(w.resetAt) : '';
+        r.dataset.lapsed = w.lapsed ? '1' : '';
       });
+    }
+
+    // "⏳ 2h15m · 14:30" (today) or "⏳ 1d17h · 06/12 02:59": the countdown and the clock time of a window's reset
+    function resetText(at) {
+      const ms = at - Date.now();
+      if (ms <= 0) return '↺ đang reset…';
+      const m = Math.floor(ms / 60000);
+      const left = m >= 1440 ? Math.floor(m / 1440) + 'd' + Math.floor((m % 1440) / 60) + 'h' : m >= 60 ? Math.floor(m / 60) + 'h' + pad2(m % 60) + 'm' : m + 'm' + pad2(Math.floor(ms / 1000) % 60) + 's';
+      const d = new Date(at);
+      const clock = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+      return '⏳ ' + left + ' · ' + (d.toDateString() === new Date().toDateString() ? clock : pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + ' ' + clock);
     }
 
     // the reset countdown runs every second in the page instead of jumping on each 5 s poll
     function tickCooldowns() {
+      document.querySelectorAll('.win-reset').forEach(el => {
+        el.textContent = el.dataset.lapsed ? 'đã reset' : el.dataset.at ? resetText(Number(el.dataset.at)) : '—';
+      });
       document.querySelectorAll('.profile-card[data-reset-at]').forEach(card => {
         const el = card.querySelector('.cooldown-text');
         if (!el || !card.dataset.resetAt) return;
@@ -1133,11 +1168,18 @@ export function renderDashboardHtml() {
         const bar = (label, q) => \`
               <div class="quota-meta"><span>\${label}</span><span class="quota-val"></span></div>
               <div class="progress-bar-bg"><div class="progress-bar-fill" style="width: 0;"></div></div>\`;
-        const quotaHtml = p.quota5h === null && p.quota7d === null
-          ? '<div class="quota-empty">Chưa có dữ liệu quota</div>'
-          : '<div class="quota-item" data-q="5h">' + (p.quota5h !== null ? bar('5 giờ', p.quota5h) : '<span class="quota-empty">5 giờ: -</span>') + '</div>' +
-            (p.quota7d !== null ? '<div class="quota-item" data-q="7d">' + bar('7 ngày', p.quota7d) + '</div>' : '');
-        const cooldownHtml = p.cooldownSec > 0 ? '<div class="cooldown-text"></div>' : '';
+        const WIN_LABEL = { '5h': '5 giờ', '7d': '7 ngày' };
+        const wins = p.windows || [];
+        const quotaHtml = !wins.length
+          ? '<div class="quota-empty">' + esc(p.usageNote ? '⚠ ' + p.usageNote : 'Chưa có dữ liệu quota') + '</div>'
+          : wins.map(w => '<div class="quota-item' + (w.lapsed ? ' is-lapsed' : '') + '" data-q="' + esc(w.key) + '">' + bar(esc(WIN_LABEL[w.key] || w.key + ' 7 ngày'), w.pct) + '<div class="win-reset"></div></div>').join('');
+        const flags = [];
+        if (p.plan) flags.push('<span class="badge badge-blue" title="Gói tài khoản">◆ ' + esc(p.plan) + '</span>');
+        if (p.login === 'no_token') flags.push('<span class="badge badge-red" title="Token đã mất hoặc refresh token hết hạn: chuyển sang profile này, /login, rồi /profile save">⛔ Cần đăng nhập lại</span>');
+        else if (p.rtDays !== null && p.rtDays !== undefined && p.rtDays <= 7) flags.push('<span class="badge badge-yellow" title="Refresh token sắp hết hạn: dùng profile này hoặc bật repair auto để gia hạn">🔑 Refresh token còn ' + p.rtDays + ' ngày</span>');
+        if (wins.length && p.usageNote && p.login !== 'no_token') flags.push('<span class="badge badge-yellow" title="Số liệu quota là của lần đọc trước">⚠ ' + esc(p.usageNote) + '</span>');
+        const flagsHtml = flags.length ? '<div class="pc-flags">' + flags.join('') + '</div>' : '';
+        const cooldownHtml = ''; // each window carries its own reset line now
         const tagsHtml = p.tags.length ? '<div class="tags">' + p.tags.map(t => '<span class="tag-pill">🏷️ ' + esc(t) + '</span>').join('') + '</div>' : '';
         const aliasHtml = p.aliases.length ? ' <span class="alias">@' + esc(p.aliases.join(', @')) + '</span>' : '';
         const badge = p.active ? '<span class="badge badge-green"><span class="pulse-dot"></span>Đang dùng</span>'
@@ -1154,6 +1196,7 @@ export function renderDashboardHtml() {
             </div>
             \${badge}
           </div>
+          \${flagsHtml}
           \${tagsHtml}
           \${p.note ? '<div class="pc-note" title="Ghi chú (/profile note)">📝 ' + esc(p.note) + '</div>' : ''}
           <div class="quota-box">\${quotaHtml}\${cooldownHtml}</div>
@@ -1451,6 +1494,8 @@ export function renderDashboardHtml() {
         ['Nhập profile từ thư mục khác', ['import'], [['dir', 'Đường dẫn thư mục'], ['flag', 'Ghi đè profile trùng tên', '--force']]],
         ['Ghi chú cho profile', ['note'], [['profile', 'Profile'], ['text', 'Nội dung']]],
         ['Xóa ghi chú', ['note', '--clear'], [['profile', 'Profile']], true],
+        ['Gắn API key vào profile', ['api-key'], [['profile', 'Profile'], ['password', 'API key (sk-ant-api…)']]],
+        ['Gỡ API key khỏi profile', ['api-key', '--remove'], [['profile', 'Profile']], true],
         ['Khôi phục profile đã xóa', ['restore'], [['text', 'Tên profile (trong thùng rác 7 ngày)']]],
         ['Gộp profile trùng tài khoản', ['dedupe', '--apply'], [], true],
       ]],
@@ -1463,6 +1508,7 @@ export function renderDashboardHtml() {
         ['Trả profile đang mượn', ['untemp'], []],
         ['Trạng thái mượn tạm', ['temp'], []],
         ['Dọn profile hỏng', ['cleanup', '--force'], [], true],
+        ['Chặn đổi sang profile sắp hết quota', ['secure'], [['choice', 'Trạng thái', ['on', 'off']]]],
         ['Đổi profile theo lịch', ['schedule'], [['text', 'Khung giờ HH:MM-HH:MM (vd: 09:00-18:00)'], ['profile', 'Profile']]],
         ['Xóa lịch đổi profile', ['unschedule'], [['text', 'Số thứ tự hoặc all', 'all']]],
         ['Làm mới token hết hạn', ['repair'], [['text', 'Profile (bỏ trống = tất cả)', '', true]]],
@@ -1566,6 +1612,9 @@ export function renderDashboardHtml() {
       'Status line chi tiết': 'Bật/tắt dòng trạng thái trong Claude Code: thanh 5h/7d, giờ reset, cảnh báo sắp cạn.',
       'Cập nhật plugin': 'Kéo bản mới nhất về. Plugin tự nạp lại sau khi cập nhật, khỏi khởi động lại Claude Code.',
       'Mở thư mục profile': 'Mở thư mục chứa profile. Ngó thì được, đừng sửa tay.',
+      'Gắn API key vào profile': 'Cho profile có sẵn thêm một API key Console. Key đi qua stdin, không nằm trên dòng lệnh.',
+      'Gỡ API key khỏi profile': 'Tháo API key ra, đăng nhập OAuth của profile vẫn giữ nguyên.',
+      'Chặn đổi sang profile sắp hết quota': 'Bật: không cho đổi tay sang tài khoản đã dùng ≥ 80% quota 5h/7d. Tắt: đổi đâu cũng được.',
       'Ghi chú cho profile': 'Dán một dòng nhắc nhở lên profile, vd: "tài khoản công ty, đừng dùng cuối tuần".',
       'Khôi phục profile đã xóa': 'Lôi profile ra khỏi thùng rác (giữ 7 ngày). Alias thì không theo về.',
       'Gộp profile trùng tài khoản': 'Nhiều profile cùng một tài khoản? Giữ cái token mới nhất, gộp phần còn lại vào.',

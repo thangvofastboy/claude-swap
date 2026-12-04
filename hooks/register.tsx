@@ -57,6 +57,8 @@ const SUBCOMMANDS = new Set([
   'enable',
   'disabled',
   'add-token',
+  'api-key',
+  'secure',
   'login',
   'run',
   'version',
@@ -146,6 +148,15 @@ export function secretToStdin(argv: string[]): [string[], string | undefined] {
     // the token is the first positional word, wherever the flags (--force, --email x) sit
     const t = argv.findIndex((a, i) => i > 0 && !a.startsWith('--') && argv[i - 1] !== '--email')
     if (t !== -1) return [['add-token', '--token-stdin', ...argv.slice(1, t), ...argv.slice(t + 1)], argv[t]]
+  }
+  if (argv[0] === 'api-key') {
+    // `api-key <name> <key>`: the key is the word that looks like one (either order), else the second positional word
+    const pos = argv.map((a, i) => [a, i] as const).filter(([a, i]) => i > 0 && !a.startsWith('--'))
+    const hit = pos.find(([a]) => a.startsWith('sk-')) ?? pos[1]
+    if (hit) {
+      const t = hit[1]
+      return [['api-key', '--key-stdin', ...argv.slice(1, t), ...argv.slice(t + 1)], argv[t]]
+    }
   }
   if (argv[0] === 'webhook' && argv[1] === 'set' && argv[3] && /^https?:\/\//.test(argv[3])) {
     return [[...argv.slice(0, 3), '--url-stdin', ...argv.slice(4)], argv[3]]
@@ -334,6 +345,7 @@ const FORMS: Form[] = [
   { key: 'schedule', fields: [{ name: 'range', label: 'khung giờ', kind: 'text', placeholder: '09:00-18:00' }, { name: 'profile', label: 'profile', kind: 'profile' }], argv: v => ['schedule', v.range, v.profile] },
   { key: 'temp', fields: [{ name: 'profile', label: 'profile', kind: 'profile' }, { name: 'duration', label: 'thời gian', kind: 'text', def: '1h', placeholder: '30m' }], argv: v => ['temp', v.profile, v.duration] },
   { key: 'budget', fields: [{ name: 'profile', label: 'profile', kind: 'profile' }, { name: 'amount', label: 'hạn mức', kind: 'text', placeholder: '50' }], argv: v => ['budget', 'set', v.profile, v.amount] },
+  { key: 'api-key', fields: [{ name: 'profile', label: 'profile', kind: 'profile' }, { name: 'key', label: 'API key', kind: 'text', placeholder: 'sk-ant-api…' }], argv: v => ['api-key', v.profile, '--key-stdin'], stdin: v => v.key },
   { key: 'webhook', fields: [{ name: 'type', label: 'loại', kind: 'choice', choices: ['telegram', 'discord', 'slack', 'generic'] }, { name: 'url', label: 'URL', kind: 'text', placeholder: 'https://…' }], argv: v => ['webhook', 'set', v.type, '--url-stdin'], stdin: v => v.url },
 ]
 let formFields: Record<string, string> = {}

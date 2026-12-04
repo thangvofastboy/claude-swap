@@ -17,6 +17,7 @@ export const USAGE_BACKOFF = 600 // seconds
 const PROMPT_FETCH_MS = 4000 // the prompt waits on `auto check`: cap its usage fetch well under fetchUsage's 10 s
 export const LABEL_5H = '5 giờ'
 export const LABEL_7D = '7 ngày'
+export const LIST_FRESH_S = 60
 export const USAGE_LIMITS = [
   ['five_hour', LABEL_5H],
   ['seven_day', LABEL_7D],
@@ -287,16 +288,29 @@ export function writeCredentials(home, data) {
   atomicWrite(f, data)
 }
 
-// `.credentials.json` also holds `mcpOAuth` (the MCP servers' own logins), which belong to the machine,
-// not the account: keep the live ones so a swap does not hand back each profile's stale snapshot.
+// `.credentials.json` also holds `mcpOAuth` (the MCP servers' own logins) and `pluginSecrets`, which belong to the
+// machine, not the account: keep the live ones so a swap does not hand back each profile's stale snapshot.
+export const MACHINE_CRED_KEYS = ['mcpOAuth', 'pluginSecrets']
 export function keepLiveMcpOAuth(liveRaw, targetRaw) {
   try {
     const live = JSON.parse(liveRaw)
     const target = JSON.parse(targetRaw)
-    if (!live?.mcpOAuth || !target || typeof target !== 'object') return targetRaw
-    return JSON.stringify({ ...target, mcpOAuth: live.mcpOAuth }, null, 2)
+    const keep = MACHINE_CRED_KEYS.filter(k => live?.[k])
+    if (!keep.length || !target || typeof target !== 'object') return targetRaw
+    return JSON.stringify({ ...target, ...Object.fromEntries(keep.map(k => [k, live[k]])) }, null, 2)
   } catch {
     return targetRaw
+  }
+}
+
+// Which account a credentials blob belongs to (Claude Code writes `accountUuid` into `claudeAiOauth`) and whether it
+// still holds a token: a logout or a failed refresh leaves the block with null tokens.
+export function credentialsInfo(raw) {
+  try {
+    const o = JSON.parse(raw || 'null')?.claudeAiOauth
+    return { uuid: o?.accountUuid || null, usable: Boolean(o?.accessToken || o?.refreshToken), refreshToken: o?.refreshToken || null }
+  } catch {
+    return { uuid: null, usable: false, refreshToken: null }
   }
 }
 
@@ -434,9 +448,17 @@ export function saveProfile(home, name, force = false) {
       if (uuid && uuid === auth.oauthAccount?.accountUuid) oldCredentials = old.credentials ?? null
     } catch {}
   }
+  let credentials = readCredentials(home) ?? oldCredentials
+  const info = credentialsInfo(credentials)
+  const uuid = auth.oauthAccount?.accountUuid
+  // another account's token (an older Claude Code process refreshed it into the file after a swap) never goes
+  // under this profile, and a logged-out block (null tokens) never replaces a saved token that may still renew
+  if ((info.uuid && uuid && info.uuid !== uuid) || (!info.usable && credentialsInfo(oldCredentials).usable)) {
+    credentials = oldCredentials
+  }
   const profile = {
     claude_json: auth,
-    credentials: readCredentials(home) ?? oldCredentials,
+    credentials,
     tags: existingTags,
     ...(existingNote ? { note: existingNote } : {}),
   }
@@ -523,8 +545,26 @@ function swapProfileLocked(home, name, options) {
   const cur = currentProfile(home)
   // re-save the profile holding the live account: Claude Code may have refreshed its tokens since the last swap.
   // Usually `.current`; after a `delete` or a /login into another saved account it is whichever profile holds it
-  const liveId = fs.existsSync(cj) ? accountId(loadClaudeJson(home).oauthAccount) : null
-  const holder = liveId
+  const liveAccount = fs.existsSync(cj) ? loadClaudeJson(home).oauthAccount : null
+  const liveId = accountId(liveAccount)
+  // the live token belongs to another account than `.claude.json` names (a Claude Code process still running on
+  // the account swapped away from refreshed it into the file): file it under its own profile, the freshest copy of
+  // that account's rotating refresh token, and re-save nothing into the profile `.claude.json` names
+  const liveCreds = readCredentials(home)
+  const credUuid = credentialsInfo(liveCreds).uuid
+  const strayToken = Boolean(credUuid && liveAccount?.accountUuid && credUuid !== liveAccount.accountUuid)
+  if (strayToken) {
+    const owner = listProfiles(home).find(n => profileIdentity(home, n).id === credUuid)
+    // a token-less block (logout) carrying the uuid must not replace the owner's saved token either
+    if (owner && credentialsInfo(liveCreds).usable) {
+      const f = profilePath(home, owner)
+      const data = readProfileFile(f, owner)
+      data.credentials = liveCreds
+      atomicWrite(f, JSON.stringify(data, null, 2))
+      if (owner === resolved) profile = data
+    }
+  }
+  const holder = liveId && !strayToken
     ? cur && profileIdentity(home, cur).id === liveId
       ? cur
       : listProfiles(home).find(n => profileIdentity(home, n).id === liveId)
@@ -550,12 +590,13 @@ function swapProfileLocked(home, name, options) {
   if (profile.credentials) {
     writeCredentials(home, liveCredentials ? keepLiveMcpOAuth(liveCredentials, profile.credentials) : profile.credentials)
   } else {
-    // a profile without a token (API key) still keeps the machine's MCP logins
-    let mcpOAuth = null
+    // a profile without a token (API key) still keeps the machine's MCP logins and plugin secrets
+    let machine = {}
     try {
-      mcpOAuth = JSON.parse(liveCredentials || 'null')?.mcpOAuth || null
+      const live = JSON.parse(liveCredentials || 'null') || {}
+      machine = Object.fromEntries(MACHINE_CRED_KEYS.filter(k => live[k]).map(k => [k, live[k]]))
     } catch {}
-    if (mcpOAuth) writeCredentials(home, JSON.stringify({ mcpOAuth }, null, 2))
+    if (Object.keys(machine).length) writeCredentials(home, JSON.stringify(machine, null, 2))
     else clearCredentials(home)
   }
   backup(cj)
@@ -798,6 +839,40 @@ export function setProfileNote(home, name, text) {
   if (clean) data.note = clean
   else delete data.note
   atomicWrite(f, JSON.stringify(data, null, 2))
+}
+
+export function maskApiKey(key) {
+  return key ? `sk-ant-api…${String(key).slice(-4)}` : ''
+}
+
+// attach, replace or (empty key) remove a profile's Console API key; its OAuth login, tags and note stay.
+// On the current profile the live ~/.claude.json gets it too, or the next re-save of the live holder drops it.
+export function setProfileApiKey(home, name, key) {
+  const f = profilePath(home, name)
+  if (!fs.existsSync(f)) throw new SwapError(`Profile '${name}' không tồn tại.`)
+  const clean = String(key ?? '').trim()
+  if (clean && !/^sk-ant-api[\w-]+$/.test(clean)) throw new SwapError('API key không hợp lệ: phải bắt đầu bằng sk-ant-api.')
+  withSwapLock(home, () => {
+    const data = readProfileFile(f, name)
+    const auth = data.claude_json && typeof data.claude_json === 'object' ? data.claude_json : {}
+    if (clean) auth.primaryApiKey = clean
+    else delete auth.primaryApiKey
+    if (!clean && Object.keys(auth).length === 0 && !data.credentials) {
+      throw new SwapError(`'${name}' chỉ có API key: gỡ key sẽ làm profile trống, hãy xoá profile thay vào đó.`)
+    }
+    data.claude_json = auth
+    atomicWrite(f, JSON.stringify(data, null, 2))
+    const cj = claudeJson(home)
+    if (!fs.existsSync(cj)) return
+    const live = loadClaudeJson(home)
+    // `.current` can be empty or stale (delete, /login): the live account itself also says which profile it is
+    const liveId = accountId(live.oauthAccount)
+    if (currentProfile(home) === name || (liveId && liveId === accountId(auth.oauthAccount))) {
+      if (clean) live.primaryApiKey = clean
+      else delete live.primaryApiKey
+      atomicWrite(cj, JSON.stringify(live, null, 2))
+    }
+  })
 }
 
 // a profile name for a login that has none, from its email (sanitised, numbered when taken)
@@ -1547,7 +1622,9 @@ export async function profileUsage(
     // failures are cached too, so an offline machine does not refetch on every prompt
     // `checked`: last look without a fetch (no token, expired live token); `at` stays the time of the numbers, so
     // the status line's stale note keeps counting from the real fetch
-    if (!force && now - Math.max(hit.at || 0, hit.checked || 0) < USAGE_TTL) return { ...row, limits: cached, note: cached.length ? '' : hit.note || '' }
+    // `force`: true refetches, a number is the oldest age (s) still served (`list` wants numbers under a minute old)
+    const ttl = force === true ? 0 : typeof force === 'number' ? force : USAGE_TTL
+    if (now - Math.max(hit.at || 0, hit.checked || 0) < ttl) return { ...row, limits: cached, note: cached.length ? '' : hit.note || '' }
     return null
   }
   const early = active && fromCache()
@@ -1558,7 +1635,10 @@ export async function profileUsage(
   let live = active
   if (live) {
     try {
-      live = accountId(loadClaudeJson(home).oauthAccount) === accountId(profile.claude_json?.oauthAccount)
+      const own = accountId(profile.claude_json?.oauthAccount)
+      // and the live token itself must be this account's: a stray refresh can leave another account's token there
+      const credUuid = credentialsInfo(readCredentials(home)).uuid
+      live = accountId(loadClaudeJson(home).oauthAccount) === own && (!credUuid || credUuid === profile.claude_json?.oauthAccount?.accountUuid)
     } catch {
       live = false
     }
@@ -1623,13 +1703,15 @@ export async function profileUsage(
   }
 }
 
-export async function usageRows(home, fetchFn = fetchUsage, force = false) {
+// `curForce`: the current profile's own freshness (`list` wants it under a minute old, the others within USAGE_TTL:
+// N calls per list would draw 429s, whose back-off then also stalls `auto check`)
+export async function usageRows(home, fetchFn = fetchUsage, force = false, curForce = force) {
   const cur = currentProfile(home)
   const cache = loadUsageCache(home)
   const before = JSON.stringify(cache, null, 2)
   const profiles = listProfiles(home)
   const rows = await Promise.all(
-    profiles.map(n => profileUsage(home, n, n === cur, fetchFn, cache, force))
+    profiles.map(n => profileUsage(home, n, n === cur, fetchFn, cache, n === cur ? curForce : force))
   )
   saveUsageCache(home, cache, before)
   return rows
@@ -1734,21 +1816,29 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
   const useColor = shouldColor(color)
   const paint = (code, text) => (useColor ? `\x1b[${code}m${text}\x1b[0m` : text)
 
-  // every quota cell is CELL_W columns wide, so the 5h and 7d columns line up row after row
-  const CELL_W = 17
-  const RESET_W = 8
-  const cell = hit => (label) => {
-    const lim = findLimit(hit, label)
-    if (!lim) return { shown: paint('90', '—'.padEnd(CELL_W)) }
-    const pct = Math.max(0, Math.min(Number(lim[1]) || 0, 100))
-    const n = Math.round(pct)
-    const num = `${String(n).padStart(3)}%`
-    const warn = n >= WARN_PCT ? '🔥' : '  ' // an emoji is always 2 columns wide, unlike ⚠, so the next column never slips
-    return { shown: `${chartBar(pct, 8, useColor)} ${useColor ? `${pctColor(n)}${num}\x1b[0m` : num}${warn}` }
-  }
-
   const aliasNames = {}
   for (const [a, p] of Object.entries(loadAliases(home))) (aliasNames[p] ||= []).push(a)
+  const en = currentLang === 'en'
+
+  const lapsed = lim => Boolean(lim?.[3]) && Date.parse(lim[3]) <= Date.now()
+  // one quota window: "5h [████░░░░]  45% ⏳2h15m → 14:30", every part at a fixed width so rows line up
+  // one quota window: a fixed-width head ("5h  [████░░░░]  45%") and the reset text, padded per column once every
+  // row is known, so the │ separators line up without reserving the widest possible text
+  const windowCell = (hit, lim, short) => {
+    const label = paint('1;36', short.padEnd(6))
+    if (!lim) return { key: short, head: `${label}${paint('90', '—'.padEnd(8 + 2 + 5 + 2))}`, when: '', code: '90' }
+    const at = parseResetTime(hit, lim)
+    // the window reset after these numbers were taken (only a full timestamp says so): they say nothing about it now
+    if (lapsed(lim)) {
+      return { key: short, head: `${label}${paint('90', `${chartBar(0, 8, false)}    –  `)}`, when: en ? 'reset' : 'đã reset', code: '90' }
+    }
+    const n = Math.round(Math.max(0, Math.min(Number(lim[1]) || 0, 100)))
+    const num = `${String(n).padStart(3)}%`
+    const when = Number.isFinite(at) && at !== Number.MAX_SAFE_INTEGER ? `⏳${resetIn(hit, lim)} → ${resetClock(at)}` : '—'
+    return { key: short, head: `${label}${chartBar(n, 8, useColor)} ${paint(pctCode(n), num)}${n >= WARN_PCT ? '🔥' : '  '}`, when, code: '36' }
+  }
+  // ⏳ is one UTF-16 unit but two columns
+  const cols = text => text.length + (text.includes('⏳') ? 1 : 0)
 
   let rows = profiles.map(n => {
     const email = maskEmail(profileEmail(home, n), masking) || ''
@@ -1756,21 +1846,18 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
     const limits = Array.isArray(hit.limits) ? hit.limits : []
     const lim5 = findLimit(hit, LABEL_5H)
     const reset5 = lim5 ? parseResetTime(hit, lim5) : NaN
-    const worst = Math.max(limitPct(hit, LABEL_5H), limitPct(hit, LABEL_7D))
+    const livePct = label => (lapsed(findLimit(hit, label)) ? 0 : limitPct(hit, label))
+    const worst = Math.max(livePct(LABEL_5H), livePct(LABEL_7D))
     const login = loginState(home, n)
     const fc = calculateForecast(home, n, 95, history)
-    const fcBadge = fc.hasData && !fc.stale && fc.trend === 'increasing' && fc.minutesUntilThreshold > 0 && fc.currentUtil < 95
-      ? paint('36', `📈 95% sau ${shortDuration(fc.minutesUntilThreshold * 60000)}`)
-      : null
-    const at = cell(hit)
-    const resetCell = label => (resetIn(hit, findLimit(hit, label)) || '—').padEnd(RESET_W)
-    const quota = limits.length
-      ? [at(LABEL_5H).shown, paint('36', resetCell(LABEL_5H)), at(LABEL_7D).shown, paint('36', resetCell(LABEL_7D).trimEnd())].join('  ')
-      : hit.note
-        ? paint('1;33', `(${hit.note})`)
-        : paint('90', '—'.padEnd(CELL_W) + '  ' + '—'.padEnd(RESET_W) + '  ' + '—'.padEnd(CELL_W) + '  —')
     const badges = []
-    if (fcBadge) badges.push(fcBadge)
+    const plan = profilePlan(home, n)
+    if (plan) badges.push(paint('1;36', `◆ ${plan.label}`))
+    if (login === 'no_token') badges.push(paint('1;31', en ? '⛔ log in again' : '⛔ cần đăng nhập lại'))
+    else if (n !== cur && plan?.rtDays !== undefined && plan.rtDays <= 7) badges.push(paint('1;33', en ? `🔑 refresh token ${plan.rtDays}d left` : `🔑 refresh token còn ${plan.rtDays} ngày`))
+    if (fc.hasData && !fc.stale && fc.trend === 'increasing' && fc.minutesUntilThreshold > 0 && fc.currentUtil < 95) {
+      badges.push(paint('36', `📈 95% ${en ? 'in' : 'sau'} ${shortDuration(fc.minutesUntilThreshold * 60000)}`))
+    }
     const dups = duplicateProfiles(home, n)
     if (dups.length) {
       const older = dups.some(d => tokenExpiry(home, d) > tokenExpiry(home, n))
@@ -1783,29 +1870,74 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
     const tags = getProfileTags(home, n)
     if (tags.length) badges.push(paint('36', `🏷️ ${stripControl(tags.join(', '))}`))
     if (disabledList.includes(n)) badges.push(paint('1;33', '(disabled)'))
-    // the numbers above are from before this failure (an expired token keeps the last good limits)
-    if (limits.length && hit.note) badges.push(paint('1;33', `⚠ ${shortNote(hit.note)}`))
-    const dot = !limits.length ? '⚪' : worst >= 95 ? '🔴' : worst >= WARN_PCT ? '🟠' : worst >= 50 ? '🟡' : '🟢'
+    // the numbers below are from before this failure (an expired token keeps the last good limits)
+    if (limits.length && hit.note && login !== 'no_token') badges.push(paint('1;33', `⚠ ${shortNote(hit.note)}`)) // ⛔ already says it
+    // the 5h and 7d windows, then each model's own 7-day limit (Fable, Opus, Sonnet) the account has
+    const models = limits.filter(l => String(l[0]).startsWith(`${LABEL_7D} `))
+    const cells = limits.length
+      ? [windowCell(hit, lim5, '5h'), windowCell(hit, findLimit(hit, LABEL_7D), '7d'), ...models.map(l => windowCell(hit, l, String(l[0]).slice(LABEL_7D.length + 1)))]
+      : null
+    const quota = cells
+      ? null
+      : hit.note
+        ? paint('1;33', `(${hit.note})`)
+        : paint('90', en ? '(no quota data yet)' : '(chưa có dữ liệu quota)')
+    const dot = login === 'no_token' ? '⚫' : !limits.length ? '⚪' : worst >= 95 ? '🔴' : worst >= WARN_PCT ? '🟠' : worst >= 50 ? '🟡' : '🟢'
     return {
-      n, email, quota, badges, dot, active: n === cur,
+      n, email, cells, quota, badges, dot, active: n === cur,
       key: { '5h': lim5 ? limitPct(hit, LABEL_5H) : Infinity, '7d': findLimit(hit, LABEL_7D) ? limitPct(hit, LABEL_7D) : Infinity, reset: Number.isFinite(reset5) ? reset5 : Infinity }[opts.sort] ?? 0,
       keep: opts.only === 'hot' ? worst >= WARN_PCT : opts.only === 'expired' ? login !== 'ok' : opts.only === 'ok' ? login === 'ok' && !hit.note : true,
     }
   })
   if (opts.sort) rows.sort((a, b) => a.key - b.key)
   rows = rows.filter(r => r.keep)
-  if (rows.length === 0) return currentLang === 'en' ? 'No profile matches the filter.' : 'Không có profile nào khớp bộ lọc.'
+  if (rows.length === 0) return en ? 'No profile matches the filter.' : 'Không có profile nào khớp bộ lọc.'
 
   const nameW = Math.max(7, ...rows.map(r => r.n.length))
   const emailW = Math.max(5, ...rows.map(r => r.email.length))
-  const head = paint('1;36', `     ${'PROFILE'.padEnd(nameW)}  ${'EMAIL'.padEnd(emailW)}  ${'5H'.padEnd(CELL_W)}  ${'RESET 5H'.padEnd(RESET_W)}  ${'7D'.padEnd(CELL_W)}  RESET 7D`)
-  const lines = rows.map(r => {
+  const now = new Date()
+  const head = `${paint('1;36', en ? '👥 Profiles' : '👥 Profile')} ${paint('90', `· ${profiles.length} · ${en ? 'updated' : 'cập nhật'} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`)}`
+  const width = {}
+  for (const r of rows) for (const c of r.cells || []) width[c.key] = Math.max(width[c.key] || 0, cols(c.when))
+  const sep = paint('90', ' │ ')
+  const lines = rows.flatMap(r => {
+    const quota = r.cells
+      ? r.cells.map(c => `${c.head}${paint(c.code, c.when + ' '.repeat(width[c.key] - cols(c.when)))}`).join(sep).trimEnd()
+      : r.quota
     const name = paint(r.active ? '1;32' : '1;37', r.n.padEnd(nameW))
-    const email = r.email.padEnd(emailW)
-    return `${r.active ? paint('1;32', '▶') : ' '} ${r.dot} ${name}  ${email}  ${r.quota}${r.badges.length ? '  ' + r.badges.join('  ') : ''}`.trimEnd()
+    const email = r.active ? paint('1;32', r.email.padEnd(emailW)) : r.email.padEnd(emailW)
+    return [
+      `${r.active ? paint('1;32', '▶') : ' '} ${r.dot} ${name}  ${email}${r.badges.length ? '  ' + r.badges.join('  ') : ''}`.trimEnd(),
+      `     ${paint('90', '└')} ${quota}`,
+    ]
   })
-  const rule = paint('90', '─'.repeat(5 + nameW + emailW + CELL_W * 2 + RESET_W + 8 + 10))
+  const rule = paint('90', '─'.repeat(Math.min(120, 6 + nameW + emailW + 60)))
   return [head, rule, ...lines].join('\n')
+}
+
+// a reset time as "14:30" today, "T6 07/12 09:00" another day (local time)
+function resetClock(ms) {
+  const d = new Date(ms)
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  if (d.toDateString() === new Date().toDateString()) return hm
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')} ${hm}`
+}
+
+// the plan a profile's login carries ("Max 20x", "Pro", "Team", "API key") and the days its refresh token has left;
+// read from the saved credentials, no request
+export function profilePlan(home, name) {
+  try {
+    const p = readProfileFile(profilePath(home, name), name)
+    if (p.claude_json?.primaryApiKey && !p.credentials) return { label: 'API key' }
+    const o = JSON.parse(p.credentials || '{}').claudeAiOauth || {}
+    const sub = String(o.subscriptionType || '')
+    const mult = String(o.rateLimitTier || '').match(/(\d+)x/)?.[1]
+    const label = sub ? `${sub[0].toUpperCase()}${sub.slice(1)}${mult ? ` ${mult}x` : ''}` : ''
+    const rtDays = typeof o.refreshTokenExpiresAt === 'number' ? Math.max(0, Math.floor((o.refreshTokenExpiresAt - Date.now()) / 86400000)) : undefined
+    return label || rtDays !== undefined ? { label: label || '—', rtDays } : null
+  } catch {
+    return null
+  }
 }
 
 const SPARK = '▁▂▃▄▅▆▇█'
@@ -1981,6 +2113,24 @@ function isRateLimited(hit) {
 }
 
 // cached quota for one profile, for callers outside the auto-switch logic (dashboard, balancing)
+// every quota window of a profile (5h, 7d, each model's own 7-day limit) for the dashboard: percent, reset time (ms)
+// and whether that reset has passed since the reading (only a full timestamp says so), plus the cached failure note
+export function profileWindows(home, cache, name) {
+  const hit = cacheHit(home, cache, name)
+  const windows = (Array.isArray(hit.limits) ? hit.limits : []).map(l => {
+    const label = String(l[0])
+    const key = label === LABEL_5H ? '5h' : label === LABEL_7D ? '7d' : label.startsWith(`${LABEL_7D} `) ? label.slice(LABEL_7D.length + 1) : label
+    const at = parseResetTime(hit, l)
+    return {
+      key,
+      pct: Math.round(Math.max(0, Math.min(Number(l[1]) || 0, 100))),
+      resetAt: Number.isFinite(at) && at !== Number.MAX_SAFE_INTEGER ? at : null,
+      lapsed: Boolean(l[3]) && Date.parse(l[3]) <= Date.now(),
+    }
+  })
+  return { windows, usageNote: hit.note ? shortNote(hit.note) : '' }
+}
+
 export function quotaSnapshot(home, cache, name) {
   const hit = cacheHit(home, cache, name)
   const lim5h = findLimit(hit, LABEL_5H)
@@ -4256,7 +4406,12 @@ export function loginState(home, name) {
     if (p.claude_json?.primaryApiKey) return 'ok'
     const oauth = JSON.parse(p.credentials || '{}').claudeAiOauth || {}
     if (!oauth.accessToken) return 'no_token'
-    if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= Date.now()) return oauth.refreshToken ? 'expired' : 'no_token'
+    if (typeof oauth.expiresAt === 'number' && oauth.expiresAt <= Date.now()) {
+      // a refresh token has its own expiry (~30 days, renewed by each refresh): past it nothing can renew the login
+      // (the current profile's saved copy is only re-saved at a swap while Claude Code keeps renewing the live one)
+      const rtDead = typeof oauth.refreshTokenExpiresAt === 'number' && oauth.refreshTokenExpiresAt <= Date.now() && name !== currentProfile(home)
+      return oauth.refreshToken && !rtDead ? 'expired' : 'no_token'
+    }
     return 'ok'
   } catch {
     return 'no_token'
@@ -4285,10 +4440,28 @@ function sessionHasLiveToken(sDir) {
   }
 }
 
+// True when the profile is the live login's account (or holds its refresh token): refresh tokens rotate, so a second
+// Claude Code (`run`, `repair`) refreshing the same grant leaves the other one holding a spent token, i.e. logged out.
+// The account is compared, not only the token: the saved copy is usually older than the live one after its first refresh.
+export function sharesLiveGrant(home, name) {
+  try {
+    const live = credentialsInfo(readCredentials(home))
+    if (!live.usable) return false
+    const saved = credentialsInfo(readProfileFile(profilePath(home, name), name).credentials)
+    if (saved.refreshToken && saved.refreshToken === live.refreshToken) return true
+    // the live token may be this account's even when `.claude.json` names another (a stray refresh after a swap)
+    if (live.uuid && live.uuid === profileIdentity(home, name).id) return true
+    const liveId = fs.existsSync(claudeJson(home)) ? accountId(loadClaudeJson(home).oauthAccount) : null
+    return Boolean(liveId) && liveId === profileIdentity(home, name).id
+  } catch {
+    return false
+  }
+}
+
 export async function repairProfile(home, name, spawn = spawnClaudeSync) {
   const resolved = resolveProfileOrAlias(home, name)
   if (!profileExists(home, resolved)) throw new SwapError(`Profile '${name}' không tồn tại.`)
-  if (resolved === currentProfile(home)) return { name: resolved, state: 'current' }
+  if (resolved === currentProfile(home) || sharesLiveGrant(home, resolved)) return { name: resolved, state: 'current' }
   const state = loginState(home, resolved)
   if (state !== 'expired') return { name: resolved, state }
   // an earlier run cut short after the refresh (a killed process) left the renewed token in the session dir:
@@ -4372,6 +4545,9 @@ export function formatRepair(r, lang = 'vi') {
 
 export function runSession(home = os.homedir(), name, cmdArgs = ['claude']) {
   const resolved = resolveProfileOrAlias(home, name)
+  if (sharesLiveGrant(home, resolved)) {
+    throw new SwapError(`'${resolved}' đang là tài khoản đăng nhập chính: hai Claude Code cùng một refresh token sẽ làm một bên bị logout. Chạy thẳng \`claude\`, hoặc /profile run một profile khác.`)
+  }
   const sDir = prepareSession(home, resolved)
   const [bin, ...args] = cmdArgs && cmdArgs.length ? cmdArgs : ['claude']
   const env = {
@@ -4774,7 +4950,7 @@ export function exportSafeShare(home = os.homedir(), outputPath = null) {
 
 export function generateCompletion(shell = 'bash') {
   const subcommands = [
-    'list', 'swap', 'new', 'save', 'delete', 'usage', 'auto', 'run', 'add-token', 'login',
+    'list', 'swap', 'new', 'save', 'delete', 'usage', 'auto', 'run', 'add-token', 'api-key', 'secure', 'login',
     'rename', 'disable', 'enable', 'disabled', 'upgrade', 'autoupdate', 'web', 'dashboard', 'balance',
     'webhook', 'budget', 'cost', 'mask', 'share', 'completion', 'alias', 'unalias', 'dedupe', 'note', 'restore', 'export-config', 'import-config', 'verify',
     'aliases', 'bind', 'unbind', 'bind-branch', 'unbind-branch', 'branch-bindings',
@@ -4930,6 +5106,8 @@ function helpText(color, lang) {
       `  ${cmd('/profile run <name> [-- cmd]')} Run isolated Claude Code session in parallel`,
       `  ${cmd('/profile login [n]')}          Get a 1-year token via claude setup-token (terminal)`,
       `  ${cmd('/profile add-token <tok> [n]')} Register profile from setup-token or API key`,
+      `  ${cmd('/profile api-key <n> <key>')} Attach an API key to a profile (--remove drops it)`,
+      `  ${cmd('/profile secure on|off')}   Block manual swaps to near-limit profiles`,
       `  ${cmd('/profile upgrade')}            Update plugin to the latest release (auto-reloads; else /reload-plugins)`,
       `  ${cmd('/profile disable <name>')}     Exclude profile from auto-switch rotation`,
       `  ${cmd('/profile enable <name>')}      Re-enable profile in auto-switch rotation`,
@@ -5032,6 +5210,8 @@ function helpText(color, lang) {
     `  ${cmd('/profile run <tên> [-- cmd]')} Chạy session Claude Code độc lập song song`,
     `  ${cmd('/profile login [tên]')}        Lấy token 1 năm qua claude setup-token (terminal)`,
     `  ${cmd('/profile add-token <tok> [tên]')} Tạo profile từ setup-token hoặc API key`,
+    `  ${cmd('/profile api-key <tên> <key>')} Gắn API key vào profile có sẵn (--remove để gỡ)`,
+    `  ${cmd('/profile secure on|off')}  Chặn đổi tay sang profile sắp hết quota`,
     `  ${cmd('/profile upgrade')}            Cập nhật plugin lên bản mới nhất (tự nạp lại; không thì /reload-plugins)`,
     `  ${cmd('/profile disable <tên>')}     Tạm dừng auto-switch đối với profile`,
     `  ${cmd('/profile enable <tên>')}      Bật lại auto-switch cho profile`,
@@ -5245,6 +5425,15 @@ export function featureItems(home) {
     ['temp', '⏳ Mượn tạm', temp ? [{ text: `${temp.tempProfile} (về ${temp.originalProfile || '—'})`, remove: ['untemp'] }] : []],
     ['budget', '💰 Ngân sách', Object.entries(budget.limits).map(([p, v]) => ({ text: `${p}: ${v} ${budget.currency}`, remove: ['budget', 'unset', p] }))],
     ['webhook', '🔔 Webhook', ['telegram', 'discord', 'slack', 'generic'].filter(k => hook[k]).map(k => ({ text: `${k}: ${maskUrl(hook[k])}`, remove: ['webhook', 'unset', k] }))],
+    // API keys are secrets: only maskApiKey() versions leave this function
+    ['api-key', '🔑 API key', profiles.flatMap(p => {
+      try {
+        const key = readProfileFile(profilePath(home, p), p).claude_json?.primaryApiKey
+        return key ? [{ text: `${p}: ${maskApiKey(key)}`, remove: ['api-key', p, '--remove'] }] : []
+      } catch {
+        return []
+      }
+    })],
   ].map(([key, title, items]) => ({ key, title, items }))
 }
 
@@ -5304,7 +5493,7 @@ const PRETTY_CMDS = new Set([
   'swap', 'undo', 'save', 'new', 'rename', 'delete', 'tag', 'untag', 'tags', 'history', 'stats', 'cooldown', 'forecast',
   'auto', 'balance', 'disable', 'enable', 'disabled', 'alias', 'unalias', 'aliases', 'notify', 'mask', 'cleanup',
   'temp', 'untemp', 'budget', 'cost', 'upgrade', 'affinity', 'unaffinity', 'affinities', 'unbind', 'bind-branch',
-  'unbind-branch', 'branch-bindings', 'lang', 'language', 'webhook', 'sync', 'import', 'add-token', 'run', 'repair', 'schedule', 'unschedule', 'settings',
+  'unbind-branch', 'branch-bindings', 'lang', 'language', 'webhook', 'sync', 'import', 'add-token', 'api-key', 'secure', 'run', 'repair', 'schedule', 'unschedule', 'settings',
   'codex', 'agy', 'opencode',
 ])
 
@@ -5440,9 +5629,22 @@ async function runCliInner(argv, home) {
           console.log(JSON.stringify(data, null, 2))
           return 0
         }
+        // the current profile's saved copy lost its token (saved while logged out) but the live login of that very
+        // account works: save it again, as a swap would, so the list (and a later swap back) see the working token
+        const cur = currentProfile(home)
+        if (cur && !isolatedSession(home) && loginState(home, cur) === 'no_token' && fs.existsSync(claudeJson(home))) {
+          const liveId = accountId(loadClaudeJson(home).oauthAccount)
+          if (liveId && liveId === profileIdentity(home, cur).id && credentialsInfo(readCredentials(home)).usable) {
+            try {
+              withSwapLock(home, () => saveProfile(home, cur, true))
+            } catch {}
+          }
+        }
+        // the current account's numbers are at most LIST_FRESH_S old, the others' within USAGE_TTL (fetched in
+        // parallel; a 429 back-off is honoured); --refresh refetches all
         const refresh = filteredArgv.includes('--refresh')
         try {
-          await usageRows(home, fetchUsage, refresh)
+          await usageRows(home, fetchUsage, refresh, refresh || LIST_FRESH_S)
         } catch {}
         const opt = flag => (filteredArgv.includes(flag) ? filteredArgv[filteredArgv.indexOf(flag) + 1] : undefined)
         const sort = opt('--sort')
@@ -5757,6 +5959,44 @@ async function runCliInner(argv, home) {
         }
         setProfileNote(home, target, clear ? '' : text)
         console.log(clear ? `📝 Đã xoá ghi chú của '${target}'.` : `📝 ${target}: ${text}`)
+        return 0
+      }
+      case 'api-key': {
+        const remove = filteredArgv.includes('--remove')
+        // --key-stdin from the hook, --password-stdin from the dashboard's password field: never on argv
+        const fromStdin = filteredArgv.includes('--key-stdin') || filteredArgv.includes('--password-stdin')
+        const [name, keyArg] = filteredArgv.slice(1).filter(a => !a.startsWith('--'))
+        const usage = 'Cú pháp: /profile api-key <tên> <sk-ant-api…> | /profile api-key <tên> --remove'
+        // a key typed where the name goes must not be echoed back in a "profile not found" error
+        if (!name || name.startsWith('sk-')) throw new SwapError(usage)
+        const target = resolveProfileOrAlias(home, name)
+        const key = remove ? '' : fromStdin ? fs.readFileSync(0, 'utf-8').trim() : keyArg
+        if (fromStdin && !remove && !key) throw new SwapError(usage)
+        if (!remove && !key) {
+          const cur = readProfileFile(profilePath(home, target), target).claude_json?.primaryApiKey
+          console.log(`🔑 ${target}: ${cur ? maskApiKey(cur) : (lang === 'en' ? 'no API key' : 'chưa có API key')}`)
+          return 0
+        }
+        setProfileApiKey(home, target, key)
+        console.log(remove
+          ? (lang === 'en' ? `🔑 Removed the API key of '${target}'.` : `🔑 Đã gỡ API key khỏi '${target}'.`)
+          : (lang === 'en' ? `🔑 '${target}' now holds API key ${maskApiKey(key)}.` : `🔑 Đã gắn API key ${maskApiKey(key)} vào '${target}'.`))
+        return 0
+      }
+      case 'secure': {
+        const arg = filteredArgv[1]
+        if (arg === undefined) {
+          const on = loadAutoSwitchConfig(home).risk !== false
+          console.log(on
+            ? '🛑 secure: bật — không cho đổi tay sang profile gần hết quota (5h/7d ≥ 80%) hoặc không có token.'
+            : '🛑 secure: tắt — đổi tay sang profile nào cũng được.')
+          return 0
+        }
+        if (!['on', 'off'].includes(arg)) throw new SwapError('Cú pháp: /profile secure [on|off]')
+        setSetting(home, 'swap.risk', arg)
+        console.log(arg === 'on'
+          ? '🛑 Đã bật secure: chặn đổi tay sang profile gần hết quota hoặc không có token.'
+          : '🛑 Đã tắt secure: đổi tay sang profile nào cũng được.')
         return 0
       }
       case 'delete': {

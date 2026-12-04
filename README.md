@@ -196,6 +196,8 @@ Phần này nghiêm túc hơn một chút, vì gõ sai lệnh thì không vui.
 | `/profile login [tên]` | Mở link `claude setup-token` (cần terminal: `node swap.js login [tên]`), dán token 1 năm vừa nhận để lưu thành profile |
 | `/profile add-token <tok> [tên]` | Tạo profile thẳng từ setup-token hoặc API key, không cần trình duyệt |
 | `echo $TOK \| node swap.js add-token - [tên]` | Đưa token qua `stdin` để nó không nằm lại trong lịch sử shell |
+| `/profile api-key <tên> <sk-ant-api…>` | Gắn API key vào profile có sẵn (giữ nguyên OAuth, tag, ghi chú); `--remove` để gỡ |
+| `/profile secure on\|off` | Bật/tắt chặn đổi tay sang profile sắp hết quota (5h/7d ≥ 80%) hoặc không có token (= `settings set swap.risk`) |
 | `/profile upgrade` | Kéo bản mới nhất về và tự nạp lại, khỏi khởi động lại Claude Code |
 | `/profile <tên> current` | Chỉ phiên này: không đổi gì, trả lệnh `run <tên>` để mở session cô lập; các session khác giữ nguyên (`/profile <tên>` vẫn đổi tất cả) |
 | `/profile settings set update.auto on\|off` | Tự cập nhật plugin khi mở Claude, 6 giờ một lần (mặc định bật) |

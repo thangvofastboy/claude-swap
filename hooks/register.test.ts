@@ -812,5 +812,8 @@ test('secrets typed into /profile go on stdin, never argv', () => {
   expect(secretToStdin(['sync', 'push', '--password', 'pw', '--force'])).toEqual([['sync', 'push', '--password-stdin', '--force'], 'pw'])
   expect(secretToStdin(['add-token', 'sk-ant-x', 'me'])).toEqual([['add-token', '--token-stdin', 'me'], 'sk-ant-x'])
   expect(secretToStdin(['add-token', '--force', '--email', 'a@b', 'sk-ant-x', 'me'])).toEqual([['add-token', '--token-stdin', '--force', '--email', 'a@b', 'me'], 'sk-ant-x'])
+  expect(secretToStdin(['api-key', 'me', 'sk-ant-api03-x'])).toEqual([['api-key', '--key-stdin', 'me'], 'sk-ant-api03-x'])
+  expect(secretToStdin(['api-key', 'me', '--remove'])).toEqual([['api-key', 'me', '--remove'], undefined])
+  expect(secretToStdin(['api-key', 'sk-ant-api03-x', 'me'])).toEqual([['api-key', '--key-stdin', 'me'], 'sk-ant-api03-x'])
   expect(secretToStdin(['list'])).toEqual([['list'], undefined])
 })
