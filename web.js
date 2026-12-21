@@ -231,6 +231,7 @@ export function getDashboardData(home = os.homedir()) {
       plan: plan?.label || null,
       // the current profile's saved copy is only re-saved at a swap: its refresh-token age says nothing
       rtDays: name !== cur && plan?.rtDays !== undefined ? plan.rtDays : null,
+      tokenDays: plan?.tokenDays ?? null, // a setup-token's one-year expiry: no refresh can extend it
       login: loginState(home, name),
     }
   })
@@ -989,10 +990,10 @@ export function renderDashboardHtml() {
 
   <!-- ADD PROFILE MODAL -->
   <div class="modal-backdrop" id="addModal">
-    <div class="modal-box">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
       <div class="modal-header">
-        <div class="modal-title">➕ Thêm Profile Mới</div>
-        <button class="modal-close" onclick="closeAddModal()">&times;</button>
+        <div class="modal-title" id="addModalTitle">➕ Thêm Profile Mới</div>
+        <button class="modal-close" onclick="closeAddModal()" aria-label="Đóng">&times;</button>
       </div>
       <div class="form-group">
         <label class="form-label">Tên Profile</label>
@@ -1000,7 +1001,7 @@ export function renderDashboardHtml() {
       </div>
       <div class="form-group">
         <label class="form-label">Setup-Token hoặc API Key (Tùy chọn)</label>
-        <textarea id="new-profile-token" class="form-control" rows="3" placeholder="Dán token bắt đầu bằng sessionKey... hoặc sk-ant-... (nếu để trống sẽ lưu tài khoản hiện tại)"></textarea>
+        <textarea id="new-profile-token" class="form-control" rows="3" placeholder="Dán token của claude setup-token (sk-ant-oat01-...) hoặc API key (sk-ant-api...) (nếu để trống sẽ lưu tài khoản hiện tại)"></textarea>
         <div style="font-size: 12px; opacity: .75; margin-top: 6px;">🔑 Token 1 năm: chạy <span class="cmd-code">claude setup-token</span> trong terminal, mở link, đăng nhập, rồi dán token <span class="cmd-code">sk-ant-oat01-…</span> vào đây. Hoặc <span class="cmd-code">node swap.js login [tên]</span> làm trọn gói.</div>
       </div>
       <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 10px;">
@@ -1010,7 +1011,7 @@ export function renderDashboardHtml() {
     </div>
   </div>
 
-  <div id="toast"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
   <div id="help-pop" class="help-pop" role="tooltip"></div>
 
 
@@ -1098,7 +1099,7 @@ export function renderDashboardHtml() {
       const old = new Map([...container.children].map(c => [c.dataset.name, c]));
       const now = Date.now();
       appData.profiles.forEach((p, i) => {
-        const key = JSON.stringify([p.name, p.active, p.email, p.note, p.tags, p.aliases, p.disabled, p.quota5h === null, p.quota7d === null, p.cooldownSec > 0, (p.windows || []).map(w => w.key + (w.lapsed ? '~' : '')), p.plan, p.login, p.rtDays, p.usageNote]);
+        const key = JSON.stringify([p.name, p.active, p.email, p.note, p.tags, p.aliases, p.disabled, p.quota5h === null, p.quota7d === null, p.cooldownSec > 0, (p.windows || []).map(w => w.key + (w.lapsed ? '~' : '')), p.plan, p.login, p.rtDays, p.tokenDays, p.usageNote]);
         let card = old.get(p.name);
         old.delete(p.name);
         if (!card || card.dataset.key !== key) {
@@ -1115,8 +1116,8 @@ export function renderDashboardHtml() {
       tickCooldowns();
     }
 
-    function fillClass(val, is7d) {
-      return 'progress-bar-fill ' + (is7d ? (val >= 85 ? 'fill-red' : 'fill-green') : val >= 95 ? 'fill-red' : val >= 80 ? 'fill-orange' : val >= 50 ? 'fill-yellow' : 'fill-green');
+    function fillClass(val) {
+      return 'progress-bar-fill ' + (val >= 95 ? 'fill-red' : val >= 80 ? 'fill-orange' : val >= 50 ? 'fill-yellow' : 'fill-green');
     }
 
     // the numbers of a card; a new bar starts at 0 and grows on the next frame
@@ -1127,7 +1128,7 @@ export function renderDashboardHtml() {
         const val = w.lapsed ? 0 : w.pct;
         item.querySelector('.quota-val').textContent = w.lapsed ? '–' : val + '%';
         const fill = item.querySelector('.progress-bar-fill');
-        fill.className = fillClass(val, w.key !== '5h');
+        fill.className = fillClass(val);
         requestAnimationFrame(() => { fill.style.width = val + '%'; });
         const r = item.querySelector('.win-reset');
         r.dataset.at = w.resetAt && !w.lapsed ? String(w.resetAt) : '';
@@ -1176,6 +1177,7 @@ export function renderDashboardHtml() {
         const flags = [];
         if (p.plan) flags.push('<span class="badge badge-blue" title="Gói tài khoản">◆ ' + esc(p.plan) + '</span>');
         if (p.login === 'no_token') flags.push('<span class="badge badge-red" title="Token đã mất hoặc refresh token hết hạn: chuyển sang profile này, /login, rồi /profile save">⛔ Cần đăng nhập lại</span>');
+        else if (p.tokenDays !== null && p.tokenDays !== undefined && p.tokenDays <= 30) flags.push('<span class="badge ' + (p.tokenDays <= 7 ? 'badge-red' : 'badge-yellow') + '" title="Token setup-token không tự gia hạn: chạy claude setup-token rồi add-token --force">⏳ Token còn ' + p.tokenDays + ' ngày</span>');
         else if (p.rtDays !== null && p.rtDays !== undefined && p.rtDays <= 7) flags.push('<span class="badge badge-yellow" title="Refresh token sắp hết hạn: dùng profile này hoặc bật repair auto để gia hạn">🔑 Refresh token còn ' + p.rtDays + ' ngày</span>');
         if (wins.length && p.usageNote && p.login !== 'no_token') flags.push('<span class="badge badge-yellow" title="Số liệu quota là của lần đọc trước">⚠ ' + esc(p.usageNote) + '</span>');
         const flagsHtml = flags.length ? '<div class="pc-flags">' + flags.join('') + '</div>' : '';
@@ -1227,7 +1229,7 @@ export function renderDashboardHtml() {
     // a % cell: the number plus a thin bar in the quota colours (width defaults to the value itself)
     function miniBar(pct, width) {
       const v = Math.round(pct);
-      return '<div class="mini"><div class="mini-bar"><i class="' + fillClass(v, false).replace('progress-bar-fill ', '') + '" style="width:' + Math.min(100, width === undefined ? v : width) + '%"></i></div><b>' + v + '%</b></div>';
+      return '<div class="mini"><div class="mini-bar"><i class="' + fillClass(v).replace('progress-bar-fill ', '') + '" style="width:' + Math.min(100, width === undefined ? v : width) + '%"></i></div><b>' + v + '%</b></div>';
     }
     function legendHtml(items) { return items.map(it => '<span><i style="background:' + it[1] + '"></i>' + esc(it[0]) + '</span>').join(''); }
 
@@ -1793,7 +1795,7 @@ export function renderDashboardHtml() {
       pop.style.left = left + 'px';
       pop.style.top = (below ? r.bottom + 8 : r.top - pop.offsetHeight - 8) + 'px';
     });
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') document.getElementById('help-pop').classList.remove('show'); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { document.getElementById('help-pop').classList.remove('show'); closeAddModal(); } });
     document.addEventListener('scroll', () => document.getElementById('help-pop').classList.remove('show'), true);
 
     let settingsKey = '';
@@ -1897,8 +1899,8 @@ export function renderDashboardHtml() {
           showToast('Lỗi: ' + data.error);
         }
       } catch (err) {
-        // matches the live-session refusal of swap.js runCliInner 'swap'
-        if (!force && /phiên khác đang dùng/.test(err.message)) {
+        // matches the live-session and swapRisk refusals of swap.js runCliInner 'swap'
+        if (!force && /phiên khác đang dùng|để vẫn chuyển/.test(err.message)) {
           if (confirm(err.message + ' Vẫn chuyển sang ' + name + '?')) doSwap(name, true);
           return;
         }
@@ -2005,6 +2007,7 @@ export function renderDashboardHtml() {
 
     function showAddModal() {
       document.getElementById('addModal').classList.add('show');
+      document.getElementById('new-profile-name').focus();
     }
     function closeAddModal() {
       document.getElementById('addModal').classList.remove('show');

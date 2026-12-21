@@ -79,6 +79,14 @@ import {
   isProfileDisabled,
   loadDisabledProfiles,
   addTokenProfile,
+  withTokenScopes,
+  compatCheck,
+  autoDoctor,
+  profilePlan,
+  runSession,
+  reloginProfile,
+  maybeAutoVerify,
+  alertLoginLost,
   prepareSession,
   keepLiveMcpOAuth,
   undoSwap,
@@ -1155,7 +1163,7 @@ describe('swap.js core functionality', () => {
   test('loginSetupToken: runs claude setup-token, then saves the pasted token', async () => {
     const calls = []
     const spawn = (bin, args, opts) => (calls.push([bin, args, opts.stdio]), { status: 0 })
-    const res = await loginSetupToken(tmpHome, 'year-tok', { spawn, ask: async () => ' sk-ant-oat01-year \n' })
+    const res = await loginSetupToken(tmpHome, 'year-tok', { spawn, ask: async () => ' sk-ant-oat01-yearxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \n' })
     assert.deepEqual(calls, [['claude', ['setup-token'], 'inherit']])
     assert.equal(res.type, 'oauth_token')
     assert.match(JSON.parse(fs.readFileSync(res.path, 'utf-8')).credentials, /sk-ant-oat01-year/)
@@ -1185,6 +1193,141 @@ describe('swap.js core functionality', () => {
     assert.equal(getCurrentGitBranch(wt), 'hotfix')
   })
 
+  test('2.1 audit: token input, API key and 403 ranking, run logout and save --force keep tokens', async () => {
+    // a word is not a token; a wrapped token loses its line break; a split token never names the profile
+    assert.equal(await runCli(['add-token', 'work'], tmpHome), 1)
+    assert.equal(await runCli(['add-token', 'sk-ant-oat01-a', 'b', 'c'], tmpHome), 1)
+    const wrapped = addTokenProfile(tmpHome, 'sk-ant-oat01-ab\ncd', 'tok')
+    assert.match(JSON.parse(fs.readFileSync(wrapped.path, 'utf-8')).credentials, /"sk-ant-oat01-abcd"/)
+    addTokenProfile(tmpHome, 'sk-ant-api03-k', 'key')
+
+    login(tmpHome, 'a', 'tok-a')
+    saveProfile(tmpHome, 'sub')
+    login(tmpHome, 'b', 'tok-b')
+    saveProfile(tmpHome, 'cur')
+    // the API key and the setup-token (quota endpoint says 403) both read as 0%: the subscription at 30% wins
+    const cache = {
+      'sub|a@example.com': { limits: [['5 giờ', 30, '']] },
+      'tok|tok@token.local': { at: Date.now() / 1000, note: 'lỗi HTTP 403 (token không có quyền xem quota, vd token setup-token)' },
+    }
+    const config = { enabled: true, threshold: 95, safeguardThreshold: null }
+    assert.equal(findNextProfile(tmpHome, { config, cache }), 'sub')
+    // unknown usage still beats per-token billing
+    cache['sub|a@example.com'] = { limits: [['5 giờ', 99, '']] }
+    assert.equal(findNextProfile(tmpHome, { config, cache }), 'tok')
+
+    // a token profile saved before scopes were written gets them on the live file at swap
+    const legacy = path.join(tmpHome, '.config', 'claude-cli-profiles', 'legacy.json')
+    fs.writeFileSync(legacy, JSON.stringify({
+      claude_json: { oauthAccount: { emailAddress: 'l@token.local', accountUuid: 'token-account-1' } },
+      credentials: JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-legacy', expiresAt: Date.now() + 1e9 } }),
+      tags: [],
+    }))
+    swapProfile(tmpHome, 'legacy', { force: true })
+    const liveCred = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', '.credentials.json'), 'utf-8'))
+    assert.deepEqual(liveCred.claudeAiOauth.scopes, ['user:inference'])
+    login(tmpHome, 'b', 'tok-b')
+
+    // a logout inside a `run` session leaves null tokens: the saved login stays
+    const sDir = path.join(tmpHome, 'sess')
+    fs.mkdirSync(sDir)
+    fs.writeFileSync(path.join(sDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: null, refreshToken: null } }))
+    syncSessionBack(tmpHome, 'cur', sDir)
+    assert.match(fs.readFileSync(profilePath(tmpHome, 'cur'), 'utf-8'), /tok-b/)
+
+    // save --force over another account's profile puts the old one in the trash
+    saveProfile(tmpHome, 'sub', true)
+    const trash = path.join(tmpHome, '.config', 'claude-cli-profiles', '.trash')
+    assert.ok(fs.readdirSync(trash).some(f => f.startsWith('sub.')))
+  })
+
+  test('setup-token care: compat check, doctor once per version, verify probe, expiry days, run env and salvage', async () => {
+    const tok = 'sk-ant-oat01-' + 'z'.repeat(95)
+    addTokenProfile(tmpHome, tok, 'yr')
+    // the fake claude: logged in only when the credentials carry scopes (the 2.1 rule)
+    const calls = []
+    const spawn = (bin, args, opts) => {
+      calls.push(args.join(' '))
+      if (args[0] === '--version') return { status: 0, stdout: '2.1.354 (Claude Code)\n' }
+      const raw = fs.readFileSync(path.join(opts.env.CLAUDE_CONFIG_DIR, '.credentials.json'), 'utf-8')
+      assert.ok(!raw.includes(tok)) // auth status refreshes an expired token: a real one would be spent
+      const cred = JSON.parse(raw)
+      return { status: 0, stdout: JSON.stringify({ loggedIn: Array.isArray(cred.claudeAiOauth.scopes) }) }
+    }
+    // a profile saved before scopes existed still reads as logged in: the check writes what a swap would
+    const f = profilePath(tmpHome, 'yr')
+    const p = JSON.parse(fs.readFileSync(f, 'utf-8'))
+    p.credentials = JSON.stringify({ claudeAiOauth: { accessToken: tok, expiresAt: Date.now() + 20 * 86400000 } })
+    fs.writeFileSync(f, JSON.stringify(p))
+    assert.deepEqual(compatCheck(tmpHome, spawn), { version: '2.1.354', rows: [{ name: 'yr', loggedIn: true }] })
+
+    // once per version; a version that cannot read a login says so
+    assert.equal(autoDoctor(tmpHome, spawn), '')
+    calls.length = 0
+    assert.equal(autoDoctor(tmpHome, spawn), '')
+    assert.deepEqual(calls, ['--version'])
+    const loggedOut = (bin, args) => ({ status: 0, stdout: args[0] === '--version' ? '2.2.0' : '{"loggedIn":false}' })
+    assert.match(autoDoctor(tmpHome, loggedOut), /2\.2\.0.*yr/)
+
+    // verify asks the token itself, not the quota endpoint
+    const rows = await verifyProfiles(tmpHome, ['yr'], async () => { throw Object.assign(new Error('x'), { status: 403 }) }, t => ({ ok: t === tok }))
+    assert.equal(rows[0].status, 'ok')
+
+    // the one-year expiry is the end of the login
+    assert.equal(profilePlan(tmpHome, 'yr').tokenDays, 19)
+
+    // run: the token goes in CLAUDE_CODE_OAUTH_TOKEN
+    const out = path.join(tmpHome, 'env.txt')
+    const script = `require('fs').writeFileSync(${JSON.stringify(out)}, process.env.CLAUDE_CODE_OAUTH_TOKEN || '')`
+    assert.equal(runSession(tmpHome, 'yr', [process.execPath, '-e', script]), 0)
+    assert.equal(fs.readFileSync(out, 'utf-8'), tok)
+
+    // a run killed before its sync-back left a newer refresh token in the session dir: the next run keeps it
+    login(tmpHome, 'r', 'tok-r')
+    saveProfile(tmpHome, 'rp')
+    const rp = profilePath(tmpHome, 'rp')
+    const d = JSON.parse(fs.readFileSync(rp, 'utf-8'))
+    d.credentials = JSON.stringify({ claudeAiOauth: { accessToken: 'tok-old', refreshToken: 'rt-old', expiresAt: 1000 } })
+    fs.writeFileSync(rp, JSON.stringify(d))
+    login(tmpHome, 'other', 'tok-other')
+    const sd = sessionDir(tmpHome, 'rp')
+    fs.mkdirSync(sd, { recursive: true })
+    fs.writeFileSync(path.join(sd, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'tok-new', refreshToken: 'rt-new', expiresAt: 2000 } }))
+    assert.equal(runSession(tmpHome, 'rp', [process.execPath, '-e', '0']), 0)
+    assert.match(fs.readFileSync(rp, 'utf-8'), /rt-new/)
+  })
+
+  test('relogin in the profile session, background verify, one login-lost alert a day', async () => {
+    login(tmpHome, 'a', 'tok-a')
+    saveProfile(tmpHome, 'ra')
+    login(tmpHome, 'b', 'tok-b')
+    saveProfile(tmpHome, 'rb')
+    // the live account is not logged in a second time here
+    assert.equal(reloginProfile(tmpHome, 'rb', () => assert.fail('no login')).state, 'current')
+
+    // a browser login inside the session lands in the profile; the live login is untouched
+    const as = account => (bin, args, opts) => {
+      assert.deepEqual(args, ['auth', 'login', '--email', 'a@example.com'])
+      fs.writeFileSync(path.join(opts.env.CLAUDE_CONFIG_DIR, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: `${account}@example.com`, accountUuid: `uuid-${account}` } }))
+      fs.writeFileSync(path.join(opts.env.CLAUDE_CONFIG_DIR, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: `tok-${account}2`, refreshToken: 'rt2', expiresAt: Date.now() + 3600000 } }))
+      return { status: 0 }
+    }
+    assert.equal(reloginProfile(tmpHome, 'ra', as('a')).state, 'ok')
+    assert.match(fs.readFileSync(profilePath(tmpHome, 'ra'), 'utf-8'), /tok-a2/)
+    assert.match(fs.readFileSync(path.join(tmpHome, '.claude', '.credentials.json'), 'utf-8'), /tok-b/)
+    // another account typed in the browser is not saved under this name
+    assert.equal(reloginProfile(tmpHome, 'ra', as('c')).state, 'other')
+    assert.doesNotMatch(fs.readFileSync(profilePath(tmpHome, 'ra'), 'utf-8'), /tok-c2/)
+
+    const spawned = []
+    assert.equal(maybeAutoVerify(tmpHome, (cmd, args) => spawned.push(args.slice(1).join(' '))), true)
+    assert.equal(maybeAutoVerify(tmpHome, () => assert.fail('ran just now')), false)
+    assert.deepEqual(spawned, ['verify --alert'])
+
+    assert.match(alertLoginLost(tmpHome, ['ra']), /relogin ra/)
+    assert.equal(alertLoginLost(tmpHome, ['ra']), '') // once a day
+  })
+
   test('addTokenProfile: register from API key and OAuth token directly', async () => {
     // API key registration
     const apiRes = addTokenProfile(tmpHome, 'sk-ant-api03-secret-key-123', 'my-api-profile')
@@ -1204,6 +1347,13 @@ describe('swap.js core functionality', () => {
     const savedOauth = JSON.parse(fs.readFileSync(oauthRes.path, 'utf-8'))
     assert.equal(savedOauth.claude_json.oauthAccount.emailAddress, 'custom@domain.com')
     assert.match(savedOauth.credentials, /sk-ant-oat01-my-oauth-token/)
+    // Claude Code 2.1+ treats a block without user:inference as logged out
+    assert.deepEqual(JSON.parse(savedOauth.credentials).claudeAiOauth.scopes, ['user:inference'])
+    // an older token profile (no scopes) gets them when written; a /login block keeps its own
+    const old = JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-x', expiresAt: 1 } })
+    assert.deepEqual(JSON.parse(withTokenScopes(old)).claudeAiOauth.scopes, ['user:inference'])
+    const full = JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r' } })
+    assert.equal(withTokenScopes(full), full)
 
     // CLI command
     assert.equal(await runCli(['add-token', 'sk-ant-api03-cli-token', 'cli-api'], tmpHome), 0)

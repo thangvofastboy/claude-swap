@@ -205,6 +205,7 @@ test('session.start automatically switches to bound profile if different from cu
     ['current'],
     ['swap', 'work', '--project'],
     ['autoupdate'],
+    ['doctor', 'auto'],
     ['statusline', 'json'],
   ])
 })

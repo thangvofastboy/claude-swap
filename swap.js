@@ -267,7 +267,24 @@ export function readCredentials(home) {
   return fs.existsSync(f) ? fs.readFileSync(f, 'utf-8') : null
 }
 
+// A `setup-token` login has no refresh token and no scopes; Claude Code 2.1+ reads a block without
+// `user:inference` as logged out (verified: `claude auth status` → loggedIn false), so give it the scope the
+// token was minted with. Logins from /login carry their own scopes and are left alone.
+export const isSetupToken = o => String(o?.accessToken || '').startsWith('sk-ant-oat') && !o.refreshToken
+
+export function withTokenScopes(raw) {
+  try {
+    const c = JSON.parse(raw)
+    const o = c?.claudeAiOauth
+    if (!isSetupToken(o) || Array.isArray(o.scopes)) return raw
+    return JSON.stringify({ ...c, claudeAiOauth: { ...o, refreshToken: null, scopes: ['user:inference'] } }, null, 2)
+  } catch {
+    return raw
+  }
+}
+
 export function writeCredentials(home, data) {
+  data = withTokenScopes(data)
   const f = credentialsFile(home)
   let fileNeeded = !useKeychain() || fs.existsSync(f)
   // with the file in use, a Keychain item is only updated, never created: a second copy would shadow the file
@@ -438,6 +455,7 @@ export function saveProfile(home, name, force = false) {
   let existingTags = []
   let existingNote
   let oldCredentials = null
+  let otherAccount = false
   if (fs.existsSync(target)) {
     try {
       const old = JSON.parse(fs.readFileSync(target, 'utf-8'))
@@ -446,6 +464,7 @@ export function saveProfile(home, name, force = false) {
       // same account: keep its saved token when the live one cannot be read (locked Keychain over SSH, Deny)
       const uuid = old.claude_json?.oauthAccount?.accountUuid
       if (uuid && uuid === auth.oauthAccount?.accountUuid) oldCredentials = old.credentials ?? null
+      otherAccount = Boolean(uuid) && uuid !== auth.oauthAccount?.accountUuid && credentialsInfo(old.credentials).usable
     } catch {}
   }
   let credentials = readCredentials(home) ?? oldCredentials
@@ -465,6 +484,8 @@ export function saveProfile(home, name, force = false) {
   if (Object.keys(profile.claude_json).length === 0 && !profile.credentials) {
     throw new SwapError('Không thấy thông tin đăng nhập nào. Hãy /login trong Claude CLI trước.')
   }
+  // --force over another account: its tokens stay recoverable with `restore`, as with add-token --force
+  if (otherAccount) moveToTrash(home, name, target)
   atomicWrite(target, JSON.stringify(profile, null, 2))
   setCurrent(home, name)
   return target
@@ -740,7 +761,7 @@ export function recordPresence(home, name, sessionId) {
 }
 
 // each profile's login checked with one real request (a local expiry date cannot see a token revoked on the server)
-export async function verifyProfiles(home, names = listProfiles(home), fetchFn = fetchUsage) {
+export async function verifyProfiles(home, names = listProfiles(home), fetchFn = fetchUsage, probe = probeSetupToken) {
   const rows = []
   for (const n of names) {
     const state = loginState(home, n)
@@ -754,13 +775,26 @@ export async function verifyProfiles(home, names = listProfiles(home), fetchFn =
     }
     let token = ''
     let apiKey = false
+    let setupToken = false
     try {
       const p = JSON.parse(fs.readFileSync(profilePath(home, n), 'utf-8'))
       apiKey = Boolean(p.claude_json?.primaryApiKey)
-      token = JSON.parse(p.credentials || '{}').claudeAiOauth?.accessToken || ''
+      const o = JSON.parse(p.credentials || '{}').claudeAiOauth || {}
+      token = o.accessToken || ''
+      setupToken = isSetupToken(o)
     } catch {}
     if (apiKey) {
       rows.push({ name: n, status: 'skip', text: 'API key, không kiểm tra qua OAuth' })
+      continue
+    }
+    if (setupToken) {
+      const r = probe(token)
+      // only a refusal of the token is a dead token: a usage limit, a timeout or no `claude` says nothing about it
+      rows.push(r.ok
+        ? { name: n, status: 'ok', text: 'token setup-token dùng được (đã thử một prompt haiku)' }
+        : r.auth
+        ? { name: n, status: 'fail', text: `token setup-token bị từ chối: ${r.detail}. Chạy claude setup-token để lấy token mới` }
+        : { name: n, status: 'unknown', text: `không thử được token: ${r.detail || 'lỗi không rõ'}` })
       continue
     }
     try {
@@ -1694,12 +1728,14 @@ export async function profileUsage(
     const note =
       err.status === 401
         ? 'lỗi HTTP 401 (token hết hạn/bị thu hồi)'
+        : err.status === 403
+        ? 'lỗi HTTP 403 (token không có quyền xem quota, vd token setup-token)'
         : err.status
         ? `lỗi HTTP ${err.status}`
         : `lỗi mạng: ${err.message}`
     // `at` stays the time of the numbers kept: a failed look only moves `checked` (the TTL reads the newer)
     cache[key] = { ...hit, checked: now, note }
-    return { ...row, note }
+    return { ...row, limits: cached, note }
   }
 }
 
@@ -1854,6 +1890,7 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
     const plan = profilePlan(home, n)
     if (plan) badges.push(paint('1;36', `◆ ${plan.label}`))
     if (login === 'no_token') badges.push(paint('1;31', en ? '⛔ log in again' : '⛔ cần đăng nhập lại'))
+    else if (plan?.tokenDays !== undefined && plan.tokenDays <= 30) badges.push(paint(plan.tokenDays <= 7 ? '1;31' : '1;33', en ? `⏳ token expires in ${plan.tokenDays}d` : `⏳ token còn ${plan.tokenDays} ngày`))
     else if (n !== cur && plan?.rtDays !== undefined && plan.rtDays <= 7) badges.push(paint('1;33', en ? `🔑 refresh token ${plan.rtDays}d left` : `🔑 refresh token còn ${plan.rtDays} ngày`))
     if (fc.hasData && !fc.stale && fc.trend === 'increasing' && fc.minutesUntilThreshold > 0 && fc.currentUtil < 95) {
       badges.push(paint('36', `📈 95% ${en ? 'in' : 'sau'} ${shortDuration(fc.minutesUntilThreshold * 60000)}`))
@@ -1934,7 +1971,10 @@ export function profilePlan(home, name) {
     const mult = String(o.rateLimitTier || '').match(/(\d+)x/)?.[1]
     const label = sub ? `${sub[0].toUpperCase()}${sub.slice(1)}${mult ? ` ${mult}x` : ''}` : ''
     const rtDays = typeof o.refreshTokenExpiresAt === 'number' ? Math.max(0, Math.floor((o.refreshTokenExpiresAt - Date.now()) / 86400000)) : undefined
-    return label || rtDays !== undefined ? { label: label || '—', rtDays } : null
+    // a setup-token cannot renew: its one-year expiry is the end of the login
+    const tokenExp = isSetupToken(o) && typeof o.expiresAt === 'number' ? o.expiresAt : undefined
+    const tokenDays = tokenExp === undefined ? undefined : Math.max(0, Math.floor((tokenExp - Date.now()) / 86400000))
+    return label || rtDays !== undefined || tokenExp !== undefined ? { label: label || (tokenExp !== undefined ? 'setup-token' : '—'), rtDays, tokenDays, tokenExp } : null
   } catch {
     return null
   }
@@ -2739,16 +2779,19 @@ export function findNextProfile(home, options = {}) {
     if (disabled.includes(name)) continue
 
     const hit = cacheHit(home, cache, name)
+    let hasApiKey = false
+    // the quota endpoint refuses a setup-token (user:inference only) with 403: usage unknown, not 0%
+    const unknown = /HTTP 403/.test(hit.note || '')
 
     try {
       const profile = JSON.parse(fs.readFileSync(profilePath(home, name), 'utf-8'))
       const tags = Array.isArray(profile.tags) ? profile.tags : []
       if (!pools.every(p => tags.includes(p))) continue
-      const hasApiKey = Boolean(profile.claude_json?.primaryApiKey)
+      hasApiKey = Boolean(profile.claude_json?.primaryApiKey)
       const oauth = JSON.parse(profile.credentials || '{}').claudeAiOauth || {}
       if (!oauth.accessToken && !hasApiKey) continue
       // a rejected token (401, none, expired) would pass as 0% used; a network or 5xx failure keeps its last numbers
-      if (!hasApiKey && /401|token/i.test(hit.note || '')) continue
+      if (!hasApiKey && !unknown && /401|token/i.test(hit.note || '')) continue
       if (!hasApiKey && typeof oauth.expiresAt === 'number' && oauth.expiresAt / 1000 < Date.now() / 1000) {
         continue
       }
@@ -2760,7 +2803,7 @@ export function findNextProfile(home, options = {}) {
 
     const util = limitPct(hit, LABEL_5H)
     const resetTime = parseResetTime(hit, findLimit(hit, LABEL_5H))
-    candidates.push({ name, util, resetTime })
+    candidates.push({ name, util, resetTime, rank: hasApiKey ? 2 : unknown ? 1 : 0 })
   }
 
   if (candidates.length === 0) {
@@ -2791,6 +2834,8 @@ export function findNextProfile(home, options = {}) {
   }
 
   candidates.sort((a, b) => {
+    // known usage first, then unknown usage (403), then API keys: no quota to read (0%) and billed per token
+    if (a.rank !== b.rank) return a.rank - b.rank
     if (a.util !== b.util) {
       return a.util - b.util
     }
@@ -4220,6 +4265,8 @@ export async function loginSetupToken(home = os.homedir(), name = null, options 
   const token = (await ask('🔑 Dán token vừa hiện (sk-ant-oat01-…): ')).trim()
   // '-' would make addTokenProfile read stdin, which is the terminal here
   if (!token.startsWith('sk-ant-')) throw new SwapError('Token không hợp lệ: cần bắt đầu bằng sk-ant-.')
+  // the prompt reads one line: a token wrapped over two arrives cut (a real one is ~108 characters)
+  if (token.length < 80) throw new SwapError('Token quá ngắn, có thể bị cắt khi dán. Dán lại toàn bộ token trên một dòng.')
   return addTokenProfile(home, token, name, { force: options.force })
 }
 
@@ -4234,6 +4281,11 @@ export function addTokenProfile(home = os.homedir(), token, name = null, options
   }
   if (!trimmedToken) {
     throw new SwapError('Vui lòng cung cấp token hoặc API key.')
+  }
+  // a token copied from a wrapped terminal line carries line breaks; a token never has whitespace
+  trimmedToken = trimmedToken.replace(/\s+/g, '')
+  if (!trimmedToken.startsWith('sk-ant-')) {
+    throw new SwapError('Token không hợp lệ: cần bắt đầu bằng sk-ant- (token của claude setup-token hoặc API key).')
   }
   const isApiKey = trimmedToken.startsWith('sk-ant-api')
   let profileName = name ? name.trim() : ''
@@ -4266,7 +4318,9 @@ export function addTokenProfile(home = os.homedir(), token, name = null, options
     credentials = JSON.stringify({
       claudeAiOauth: {
         accessToken: trimmedToken,
+        refreshToken: null,
         expiresAt: Date.now() + 365 * 24 * 3600 * 1000, // `claude setup-token` issues a 1-year token
+        scopes: ['user:inference'],
       },
     })
   }
@@ -4351,7 +4405,7 @@ export function prepareSession(home = os.homedir(), name) {
   linkSharedConfig(home, sDir)
   if (pData.credentials) {
     const liveCredentials = readCredentials(home)
-    const credentials = liveCredentials ? keepLiveMcpOAuth(liveCredentials, pData.credentials) : pData.credentials
+    const credentials = withTokenScopes(liveCredentials ? keepLiveMcpOAuth(liveCredentials, pData.credentials) : pData.credentials)
     atomicWrite(credFile, credentials)
     // macOS reads the per-dir Keychain item first; overwrite it so a stale token there cannot win.
     // A locked/missing login keychain (SSH) must not abort `run`: the file above is the fallback.
@@ -4394,7 +4448,8 @@ export function syncSessionBack(home = os.homedir(), name, sDir) {
     const live =
       (process.platform === 'darwin' && readKeychain(sessionKeychainService(sDir))) ||
       (fs.existsSync(credFile) ? fs.readFileSync(credFile, 'utf-8') : null)
-    if (live) pData.credentials = live
+    // a logout or failed refresh in the session leaves null tokens: never put that over the saved login
+    if (live && (credentialsInfo(live).usable || !credentialsInfo(pData.credentials).usable)) pData.credentials = live
     atomicWrite(target, JSON.stringify(pData, null, 2))
   } catch {}
 }
@@ -4425,15 +4480,20 @@ export function brokenProfiles(home) {
 }
 
 // Renews an expired login without swapping to it. One tiny request in an isolated session (as `run` does) makes
-// Claude Code refresh the token, and syncSessionBack saves it into the profile; `claude auth status` does not refresh.
+// Claude Code refresh the token, and syncSessionBack saves it into the profile. (`claude auth status` also refreshes on
+// 2.1.354, verified, but run on real tokens anywhere else it would spend them: see compatCheck.)
 // True when a `run`/`repair` session dir holds a token that still works: read where Claude Code writes it,
 // the per-dir Keychain item on macOS, else the file (as syncSessionBack reads it).
+function sessionOauth(sDir) {
+  const raw =
+    (process.platform === 'darwin' && readKeychain(sessionKeychainService(sDir))) ||
+    fs.readFileSync(path.join(sDir, '.credentials.json'), 'utf-8')
+  return JSON.parse(raw).claudeAiOauth || {}
+}
+
 function sessionHasLiveToken(sDir) {
   try {
-    const raw =
-      (process.platform === 'darwin' && readKeychain(sessionKeychainService(sDir))) ||
-      fs.readFileSync(path.join(sDir, '.credentials.json'), 'utf-8')
-    const oauth = JSON.parse(raw).claudeAiOauth || {}
+    const oauth = sessionOauth(sDir)
     return Boolean(oauth.accessToken) && !(typeof oauth.expiresAt === 'number' && oauth.expiresAt <= Date.now())
   } catch {
     return false
@@ -4456,6 +4516,122 @@ export function sharesLiveGrant(home, name) {
   } catch {
     return false
   }
+}
+
+// A `run` killed with its terminal (SIGHUP) never reached syncSessionBack: when its session dir holds a refresh token
+// that rotated after the saved one, that is the only live copy, and prepareSession would overwrite it.
+function sessionTokenNewer(home, name, sDir) {
+  try {
+    const s = sessionOauth(sDir)
+    const p = JSON.parse(readProfileFile(profilePath(home, name), name).credentials || '{}').claudeAiOauth || {}
+    return Boolean(s.refreshToken) && s.refreshToken !== p.refreshToken && (s.expiresAt || 0) > (p.expiresAt || 0)
+  } catch {
+    return false
+  }
+}
+
+// a child `claude` must see only the login we give it: an inherited token or key would win over the config dir
+function cleanClaudeEnv(extra) {
+  const env = { ...process.env, ...extra }
+  for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) if (!(k in extra)) delete env[k]
+  return env
+}
+
+// One tiny request with a setup-token alone (an empty config dir, the official env var). The token lacks
+// user:profile, so the quota endpoint is no test of it; a real request is. `auth` marks a refusal of the token itself.
+export function probeSetupToken(token, spawn = spawnClaudeSync) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-swap-probe-'))
+  try {
+    const res = spawn('claude', ['-p', 'Reply with: ok', '--model', 'haiku'], {
+      env: cleanClaudeEnv({ CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: token }),
+      encoding: 'utf-8',
+      timeout: 120000,
+      cwd: os.tmpdir(),
+    })
+    const detail = String(res?.error?.message || res?.stderr || res?.stdout || '').trim().split('\n')[0].slice(0, 160)
+    return { ok: res?.status === 0, auth: /\b40[13]\b|authenticat|scope/i.test(detail), detail }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// Does the installed Claude Code still read each saved login's format? Each profile's login, with every secret swapped
+// for a dummy and an expiry a year out, goes into a throwaway config dir, and `claude auth status` says whether it
+// counts as logged in. Never real tokens: on 2.1.354 `auth status` refreshes an expired access token (verified), which
+// spends the saved refresh token and logs the profile out. Catches a format change like 2.1's `scopes`.
+export function compatCheck(home, spawn = spawnClaudeSync) {
+  const ver = spawn('claude', ['--version'], { encoding: 'utf-8', timeout: 20000, env: cleanClaudeEnv({}) })
+  const version = String(ver?.stdout || '').trim().split(/\s/)[0] || null
+  const rows = []
+  if (!version) return { version, rows }
+  for (const name of listProfiles(home)) {
+    let p
+    let o
+    try {
+      p = readProfileFile(profilePath(home, name), name)
+      o = JSON.parse(p.credentials || '{}')?.claudeAiOauth
+    } catch {
+      continue
+    }
+    if (!credentialsInfo(p.credentials).usable && !p.claude_json?.primaryApiKey) continue // no login: `verify`/`list` say so
+    const dummy = prefix => `${prefix}${'x'.repeat(95)}`
+    const oauth = o && {
+      ...o,
+      ...(o.accessToken ? { accessToken: dummy(String(o.accessToken).slice(0, 13)) } : {}),
+      ...(o.refreshToken ? { refreshToken: dummy(String(o.refreshToken).slice(0, 13)) } : {}),
+      expiresAt: Date.now() + 365 * 86400000,
+    }
+    const auth = Object.fromEntries(AUTH_KEYS.filter(k => p.claude_json && k in p.claude_json).map(k => [k, p.claude_json[k]]))
+    if (auth.primaryApiKey) auth.primaryApiKey = dummy('sk-ant-api03-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-swap-compat-'))
+    try {
+      fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ ...auth, hasCompletedOnboarding: true }), { mode: 0o600 })
+      if (oauth) fs.writeFileSync(path.join(dir, '.credentials.json'), withTokenScopes(JSON.stringify({ claudeAiOauth: oauth })), { mode: 0o600 })
+      const res = spawn('claude', ['auth', 'status'], { env: cleanClaudeEnv({ CLAUDE_CONFIG_DIR: dir }), encoding: 'utf-8', timeout: 30000, cwd: os.tmpdir() })
+      let loggedIn = null
+      try {
+        loggedIn = JSON.parse(res?.stdout || '').loggedIn === true
+      } catch {}
+      rows.push({ name, loggedIn })
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  return { version, rows }
+}
+
+export function formatCompat(c, lang = 'vi') {
+  const en = lang === 'en'
+  if (!c.version) return en ? '❔ Claude Code: `claude --version` did not answer.' : '❔ Claude Code: `claude --version` không trả lời.'
+  const bad = c.rows.filter(r => r.loggedIn === false)
+  const lines = [`🔌 Claude Code ${c.version}: ${en ? `${c.rows.length - bad.length}/${c.rows.length} saved logins readable` : `đọc được ${c.rows.length - bad.length}/${c.rows.length} đăng nhập đã lưu`}`]
+  for (const r of bad) lines.push(en ? `   ❌ ${r.name}: this version reads it as logged out (update claude-swap, or log in again)` : `   ❌ ${r.name}: bản này coi là chưa đăng nhập (cập nhật claude-swap, hoặc đăng nhập lại)`)
+  for (const r of c.rows.filter(r => r.loggedIn === null)) lines.push(`   ❔ ${r.name}: ${en ? 'no answer from auth status' : 'auth status không trả lời'}`)
+  return lines.join('\n')
+}
+
+export function doctorStateFile(home) {
+  return path.join(profilesDir(home), '.doctor.json')
+}
+
+// From the session start: once per Claude Code version, the compat check; a failure goes out as a desktop
+// notification and a webhook, and as a `[doctor]` line the hook toasts. Silent when the version is unchanged.
+export function autoDoctor(home, spawn = spawnClaudeSync) {
+  if (isolatedSession(home)) return ''
+  let last = {}
+  try {
+    last = JSON.parse(fs.readFileSync(doctorStateFile(home), 'utf-8'))
+  } catch {}
+  const ver = spawn('claude', ['--version'], { encoding: 'utf-8', timeout: 20000, env: cleanClaudeEnv({}) })
+  const version = String(ver?.stdout || '').trim().split(/\s/)[0] || null
+  if (!version || version === last.version) return ''
+  const bad = compatCheck(home, spawn).rows.filter(r => r.loggedIn === false).map(r => r.name)
+  atomicWrite(doctorStateFile(home), JSON.stringify({ version, at: Date.now(), bad }))
+  if (!bad.length) return ''
+  const text = `⚠ [claude-swap] Claude Code ${version} không đọc được đăng nhập của: ${bad.join(', ')}. Chạy /profile doctor, rồi /profile upgrade.`
+  sendNotification(home, 'claude-swap', text)
+  if (Object.values(loadWebhookConfig(home)).some(Boolean)) trackWebhook(sendWebhookNotification(home, { event: 'compat_problem', profile: bad[0], reason: 'compat_problem', text }))
+  return text
 }
 
 export async function repairProfile(home, name, spawn = spawnClaudeSync) {
@@ -4518,8 +4694,39 @@ export function maybeAutoRepair(home, spawn = spawnDetached) {
   const cur = currentProfile(home)
   if (!listProfiles(home).some(n => n !== cur && loginState(home, n) === 'expired')) return false
   atomicWrite(repairConfigFile(home), JSON.stringify({ ...cfg, lastRun: Date.now() }))
-  spawn(process.execPath, [SCRIPT_PATH, 'repair'])
+  spawn(process.execPath, [SCRIPT_PATH, 'repair', '--alert'])
   return true
+}
+
+// From the same tick, always on: every AUTO_REPAIR_MS a background `verify --alert` asks the server about each saved
+// login (no prompt is sent), so a revoked one is reported before a swap lands on it.
+export function maybeAutoVerify(home, spawn = spawnDetached) {
+  const cfg = loadRepairConfig(home)
+  if (Date.now() - (cfg.verifyRun || 0) < AUTO_REPAIR_MS || isolatedSession(home) || listProfiles(home).length < 2) return false
+  atomicWrite(repairConfigFile(home), JSON.stringify({ ...cfg, verifyRun: Date.now() }))
+  spawn(process.execPath, [SCRIPT_PATH, 'verify', '--alert'])
+  return true
+}
+
+// Logs a profile back in without touching the live login: `claude auth login` (browser) in the profile's own session
+// dir, then syncSessionBack, which refuses another account. Not for the live account: a second grant from a login
+// there is not worth the risk to the one Claude Code is using; /login in Claude Code does that.
+export function reloginProfile(home, name, spawn = spawnClaudeSync) {
+  const resolved = resolveProfileOrAlias(home, name)
+  if (!profileExists(home, resolved)) throw new SwapError(`Profile '${name}' không tồn tại.`)
+  if (resolved === currentProfile(home) || sharesLiveGrant(home, resolved)) return { name: resolved, state: 'current' }
+  const { email, id } = profileIdentity(home, resolved)
+  const sDir = prepareSession(home, resolved)
+  const prefill = email && !/@(token|api)\.local$/.test(email) ? ['--email', email] : []
+  const res = spawn('claude', ['auth', 'login', ...prefill], { env: cleanClaudeEnv({ CLAUDE_CONFIG_DIR: sDir }), stdio: 'inherit' })
+  if (res?.error || res?.status !== 0) return { name: resolved, state: 'failed' }
+  let got = null
+  try {
+    got = JSON.parse(fs.readFileSync(path.join(sDir, '.claude.json'), 'utf-8')).oauthAccount
+  } catch {}
+  if (id && accountId(got) && accountId(got) !== id) return { name: resolved, state: 'other', email: got?.emailAddress || '' }
+  syncSessionBack(home, resolved, sDir)
+  return { name: resolved, state: loginState(home, resolved) === 'ok' ? 'ok' : 'failed' }
 }
 
 export function formatRepair(r, lang = 'vi') {
@@ -4548,12 +4755,19 @@ export function runSession(home = os.homedir(), name, cmdArgs = ['claude']) {
   if (sharesLiveGrant(home, resolved)) {
     throw new SwapError(`'${resolved}' đang là tài khoản đăng nhập chính: hai Claude Code cùng một refresh token sẽ làm một bên bị logout. Chạy thẳng \`claude\`, hoặc /profile run một profile khác.`)
   }
+  const prior = sessionDir(home, resolved)
+  if (fs.existsSync(prior) && sessionTokenNewer(home, resolved, prior)) syncSessionBack(home, resolved, prior)
   const sDir = prepareSession(home, resolved)
   const [bin, ...args] = cmdArgs && cmdArgs.length ? cmdArgs : ['claude']
-  const env = {
-    ...process.env,
-    CLAUDE_CONFIG_DIR: sDir,
-  }
+  // a setup-token goes in the env var Claude Code documents for it, so a change of the file format cannot log it out;
+  // for any other profile an inherited one would win over the session's own login, so it is dropped
+  let oauth = null
+  try {
+    oauth = JSON.parse(readProfileFile(profilePath(home, resolved), resolved).credentials || '{}')?.claudeAiOauth
+  } catch {}
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: sDir }
+  if (isSetupToken(oauth)) env.CLAUDE_CODE_OAUTH_TOKEN = oauth.accessToken
+  else delete env.CLAUDE_CODE_OAUTH_TOKEN
   const res = spawnClaudeSync(bin, args, {
     env,
     stdio: 'inherit',
@@ -4756,6 +4970,18 @@ export function sendQuotaAlerts(home, cache = loadUsageCache(home)) {
       text: `⚠ [claude-swap] ${n}: không còn token đăng nhập, cần /login lại rồi /profile new ${n} --force.`,
     })
   }
+  for (const n of listProfiles(home)) {
+    const plan = profilePlan(home, n)
+    if (plan?.tokenDays === undefined || plan.tokenDays > 30 || disabledNow.includes(n)) continue
+    const stage = plan.tokenDays <= 7 ? 7 : 30
+    alerts.push({
+      // `|login|` keeps the key past the 8-day prune; the expiry in it lets a re-minted token warn again
+      key: `${profileEmail(home, n)}|login|exp${stage}|${plan.tokenExp}`,
+      event: 'token_expiring',
+      profile: n,
+      text: `⏳ [claude-swap] ${n}: token setup-token còn ${plan.tokenDays} ngày. Chạy claude setup-token rồi /profile add-token <token> ${n} --force.`,
+    })
+  }
   for (const n of recoveredProfiles(home, cache, cur)) {
     alerts.push({
       key: `${profileEmail(home, n)}|recovered|${resetKey(cacheHit(home, cache, n), [LABEL_5H, LABEL_7D])}`,
@@ -4783,6 +5009,26 @@ export function sendQuotaAlerts(home, cache = loadUsageCache(home)) {
     trackWebhook(sendWebhookNotification(home, { event: a.event, profile: a.profile, reason: a.event, text }))
   }
   atomicWrite(alertsSentFile(home), JSON.stringify(sent, null, 2))
+}
+
+// Profiles a background `verify`/`repair` found logged out: one notification and webhook a day naming them all,
+// with the terminal command that logs them back in.
+export function alertLoginLost(home, names) {
+  let sent = {}
+  try {
+    sent = JSON.parse(fs.readFileSync(alertsSentFile(home), 'utf-8'))
+  } catch {}
+  const key = n => `${profileEmail(home, n)}|lost|${localDay(Date.now())}`
+  const fresh = names.filter(n => !sent[key(n)])
+  if (!fresh.length) return ''
+  const text = `⚠ [claude-swap] Mất đăng nhập: ${fresh.join(', ')}. Đăng nhập lại trong terminal: node "${SCRIPT_PATH}" relogin ${fresh.join(' ')}`
+  sendNotification(home, 'claude-swap', text)
+  if (!silenced() && Object.values(loadWebhookConfig(home)).some(Boolean)) {
+    trackWebhook(sendWebhookNotification(home, { event: 'login_problem', profile: fresh[0], reason: 'login_problem', text }))
+  }
+  for (const n of fresh) sent[key(n)] = Date.now()
+  atomicWrite(alertsSentFile(home), JSON.stringify(sent, null, 2))
+  return text
 }
 
 export async function testWebhook(home = os.homedir(), type = null) {
@@ -4950,7 +5196,7 @@ export function exportSafeShare(home = os.homedir(), outputPath = null) {
 
 export function generateCompletion(shell = 'bash') {
   const subcommands = [
-    'list', 'swap', 'new', 'save', 'delete', 'usage', 'auto', 'run', 'add-token', 'api-key', 'secure', 'login',
+    'list', 'swap', 'new', 'save', 'delete', 'usage', 'auto', 'run', 'add-token', 'api-key', 'secure', 'login', 'relogin',
     'rename', 'disable', 'enable', 'disabled', 'upgrade', 'autoupdate', 'web', 'dashboard', 'balance',
     'webhook', 'budget', 'cost', 'mask', 'share', 'completion', 'alias', 'unalias', 'dedupe', 'note', 'restore', 'export-config', 'import-config', 'verify',
     'aliases', 'bind', 'unbind', 'bind-branch', 'unbind-branch', 'branch-bindings',
@@ -5105,6 +5351,7 @@ function helpText(color, lang) {
       `  ${cmd('/profile lang [vi|en]')}      View or switch language (Vietnamese / English)`,
       `  ${cmd('/profile run <name> [-- cmd]')} Run isolated Claude Code session in parallel`,
       `  ${cmd('/profile login [n]')}          Get a 1-year token via claude setup-token (terminal)`,
+      `  ${cmd('/profile relogin [n...]')}     Log logged-out profiles back in, live login untouched (terminal)`,
       `  ${cmd('/profile add-token <tok> [n]')} Register profile from setup-token or API key`,
       `  ${cmd('/profile api-key <n> <key>')} Attach an API key to a profile (--remove drops it)`,
       `  ${cmd('/profile secure on|off')}   Block manual swaps to near-limit profiles`,
@@ -5209,6 +5456,7 @@ function helpText(color, lang) {
     `  ${cmd('/profile lang [vi|en]')}      Xem hoặc đổi ngôn ngữ (Tiếng Việt / English)`,
     `  ${cmd('/profile run <tên> [-- cmd]')} Chạy session Claude Code độc lập song song`,
     `  ${cmd('/profile login [tên]')}        Lấy token 1 năm qua claude setup-token (terminal)`,
+    `  ${cmd('/profile relogin [tên...]')}   Đăng nhập lại profile bị mất đăng nhập, không đụng tài khoản đang dùng (terminal)`,
     `  ${cmd('/profile add-token <tok> [tên]')} Tạo profile từ setup-token hoặc API key`,
     `  ${cmd('/profile api-key <tên> <key>')} Gắn API key vào profile có sẵn (--remove để gỡ)`,
     `  ${cmd('/profile secure on|off')}  Chặn đổi tay sang profile sắp hết quota`,
@@ -5722,6 +5970,40 @@ async function runCliInner(argv, home) {
         }
         return 0
       }
+      case 'relogin': {
+        const asked = filteredArgv.slice(1).filter(a => !a.startsWith('--'))
+        const names = asked.length ? asked.map(n => resolveProfileOrAlias(home, n)) : brokenProfiles(home)
+        if (!names.length) {
+          console.log('✅ Mọi profile đều đăng nhập tốt, không cần đăng nhập lại.')
+          return 0
+        }
+        if (!process.stdin.isTTY) throw new SwapError(`relogin mở trình duyệt và cần terminal: node "${SCRIPT_PATH}" relogin ${asked.join(' ')}`.trim())
+        let bad = 0
+        for (const n of names) {
+          // a token that only expired renews without a browser
+          if (loginState(home, n) === 'expired') {
+            const r = await repairProfile(home, n)
+            if (r.state === 'repaired') {
+              console.log(formatRepair(r, lang))
+              continue
+            }
+          }
+          console.log(`\n🔑 ${n} (${profileIdentity(home, n).email || '?'}): đăng nhập trong trình duyệt…`)
+          const r = reloginProfile(home, n)
+          if (r.state === 'ok') console.log(`✅ ${n}: đã đăng nhập lại và lưu.`)
+          else {
+            bad++
+            console.log(
+              r.state === 'current'
+                ? `➖ ${n}: đang là tài khoản chính, dùng /login ngay trong Claude Code rồi /profile save ${n} --force.`
+                : r.state === 'other'
+                ? `❌ ${n}: bạn vừa đăng nhập ${r.email}, không phải tài khoản của profile này. Không lưu.`
+                : `❌ ${n}: đăng nhập không xong.`
+            )
+          }
+        }
+        return bad ? 1 : 0
+      }
       case 'login': {
         if (!process.stdin.isTTY) {
           throw new SwapError(
@@ -5748,6 +6030,8 @@ async function runCliInner(argv, home) {
         const words = filteredArgv.slice(1).filter((a, i) => !a.startsWith('--') && i !== emailIdx)
         const token = fromStdin ? fs.readFileSync(0, 'utf-8').trim() : words[0]
         const pName = words[fromStdin ? 0 : 1] || null
+        // a token pasted with a line break arrives as two words: the tail must not become the profile name
+        if (words.length > (fromStdin ? 1 : 2)) throw new SwapError('Thừa tham số: add-token <token> [tên]. Token bị xuống dòng? Dán lại trên một dòng.')
         const force = filteredArgv.includes('--force')
         const res = addTokenProfile(home, token, pName, { email, force })
         console.log(
@@ -5824,18 +6108,21 @@ async function runCliInner(argv, home) {
           )
           return 0
         }
-        const names = filteredArgv[1] ? [filteredArgv[1]] : brokenProfiles(home)
+        const alert = filteredArgv.includes('--alert')
+        const asked = filteredArgv.slice(1).filter(a => !a.startsWith('--'))
+        const names = asked.length ? asked.slice(0, 1) : brokenProfiles(home)
         if (!names.length) {
           console.log(lang === 'en' ? '✅ Every saved login works.' : '✅ Mọi profile đều đăng nhập tốt, không cần sửa.')
           return 0
         }
-        let failed = 0
+        const failed = []
         for (const n of names) {
           const r = await repairProfile(home, n)
-          if (r.state === 'failed') failed++
+          if (r.state === 'failed' || r.state === 'no_token') failed.push(r.name)
           console.log(formatRepair(r, lang))
         }
-        return failed ? 1 : 0
+        if (alert) alertLoginLost(home, failed)
+        return failed.length ? 1 : 0
       }
       case 'usage': {
         const refresh = filteredArgv.includes('--refresh')
@@ -6015,9 +6302,13 @@ async function runCliInner(argv, home) {
         return 0
       }
       case 'verify': {
-        const only = filteredArgv[1]
+        // --alert: the background run; no test prompt is sent, and what fails goes out as a notification
+        const alert = filteredArgv.includes('--alert')
+        const only = filteredArgv.slice(1).find(a => !a.startsWith('--'))
         if (only && !profileExists(home, only)) throw new SwapError(`Profile '${only}' không tồn tại.`)
-        const rows = await verifyProfiles(home, only ? [only] : listProfiles(home))
+        const noProbe = () => ({ ok: false, auth: false, detail: 'không thử prompt ở nền' })
+        const rows = await verifyProfiles(home, only ? [only] : listProfiles(home), fetchUsage, alert ? noProbe : probeSetupToken)
+        if (alert) alertLoginLost(home, rows.filter(r => r.status === 'fail').map(r => r.name))
         const icon = { ok: '✅', fail: '❌', skip: '➖', unknown: '❔' }
         for (const r of rows) console.log(`${icon[r.status]} ${r.name}: ${r.text}`)
         return rows.some(r => r.status === 'fail') ? 1 : 0
@@ -6412,8 +6703,15 @@ async function runCliInner(argv, home) {
         return 0
       }
       case 'doctor': {
+        // `doctor auto` is the session-start run: the compat check once per Claude Code version, a `[doctor]` line to toast
+        if (filteredArgv[1] === 'auto') {
+          const warn = autoDoctor(home)
+          if (warn) console.log(`[doctor] ${warn}`)
+          return 0
+        }
         const diag = diagnoseProfiles(home)
         console.log(formatDiagnostics(diag, color, lang))
+        console.log(`\n${formatCompat(compatCheck(home), lang)}`)
         return 0
       }
       case 'statusline': {
@@ -6450,6 +6748,7 @@ async function runCliInner(argv, home) {
             }
             sendQuotaAlerts(home)
             maybeAutoRepair(home)
+            maybeAutoVerify(home)
           } catch {}
         }
         console.log(

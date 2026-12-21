@@ -60,6 +60,7 @@ const SUBCOMMANDS = new Set([
   'api-key',
   'secure',
   'login',
+  'relogin',
   'run',
   'version',
   'upgrade',
@@ -140,7 +141,7 @@ let launcher = -1
 
 // the plugin is the repo itself: swap.js sits next to .claude-plugin/ and hooks/
 // commands that run `claude` themselves (repair, upgrade) or talk to a remote: past the 30 s default
-const SLOW = new Set(['repair', 'upgrade', 'autoupdate', 'sync', 'run'])
+const SLOW = new Set(['repair', 'upgrade', 'autoupdate', 'sync', 'run', 'verify'])
 
 // a secret typed into `/profile …` goes to swap.js on stdin: argv shows in `ps`
 export function secretToStdin(argv: string[]): [string[], string | undefined] {
@@ -548,6 +549,14 @@ export const register: Register = on => {
         if (ran.exitCode !== 0 || !ran.stdout.trim()) return
         $.ui.toast('⬆️ claude-swap đã cập nhật, đang nạp lại plugin...')
         $.clock.after(500, () => void $.command.run({ command: 'reload-plugins' }).catch(() => undefined))
+      })
+      .catch(() => undefined)
+
+    // after a Claude Code update: does it still read every saved login? Never awaited, silent unless one fails
+    void runSwap($, ['doctor', 'auto'])
+      .then(ran => {
+        const warn = ran.stdout.match(/^\[doctor\] (.*)$/m)
+        if (warn) $.ui.toast(warn[1])
       })
       .catch(() => undefined)
 
@@ -994,6 +1003,7 @@ export const register: Register = on => {
     // `pick` without a TTY swapped straight to the next name, past every swap check: `swap` (no name) picks the
     // next profile with all of them
     if (argv[0] === 'pick') return { text: `Chọn bằng phím mũi tên trong terminal: node "${$.plugin.root}/swap.js" pick, hoặc /profile swap để sang profile kế tiếp` }
+    if (argv[0] === 'relogin') return { text: `Mở trình duyệt để đăng nhập lại, cần terminal: node "${$.plugin.root}/swap.js" relogin ${argv.slice(1).join(' ')}`.trim() }
     if (argv[0] === 'run' && !argv.includes('--')) return { text: `Chạy trong terminal: node "${$.plugin.root}/swap.js" run ${argv[1] || '<tên>'}` }
 
     // bare `/profile settings` opens the editor; with arguments (`settings set k v`) it runs as any command
