@@ -2877,6 +2877,52 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     assert.equal(loadAutoSwitchConfig(tmpHome).step, null)
   })
 
+  test('auto profiles: only the chosen profiles take part, each leaving at its own % left', async () => {
+    for (const n of ['ap1', 'ap2', 'ap3', 'ap4']) {
+      login(tmpHome, n, `tok-${n}`)
+      saveProfile(tmpHome, n)
+    }
+    swapProfile(tmpHome, 'ap1')
+    const cache = pct => Object.fromEntries(Object.entries(pct).map(([n, v]) => [`${n}|${n}@example.com`, { limits: [['5 giờ', v, '20:00'], ['7 ngày', 1, '20:00']] }]))
+    const config = { enabled: true, threshold: 95, safeguardThreshold: null, order: [], profiles: { ap1: 20, ap2: 50, ap3: null } }
+    // 79% used is 21% left: stays; 80% used is 20% left: leaves
+    let res = await autoCheckAndSwap(tmpHome, { config, cache: cache({ ap1: 79, ap2: 0, ap3: 0, ap4: 0 }) })
+    assert.deepEqual([res.swapped, res.threshold], [false, 80])
+    // ap4 is idle but not chosen; ap2 is past its own 50%; ap3 follows the shared threshold
+    res = await autoCheckAndSwap(tmpHome, { config, cache: cache({ ap1: 80, ap2: 50, ap3: 90, ap4: 0 }) })
+    assert.deepEqual([res.swapped, res.to], [true, 'ap3'])
+    res = await autoCheckAndSwap(tmpHome, { config, cache: cache({ ap1: 80, ap2: 50, ap3: 94, ap4: 0 }) })
+    assert.equal(res.swapped, false)
+    // the most room before its own limit wins: ap1 has 40 points to go, ap2 only 30 although it used less
+    res = await autoCheckAndSwap(tmpHome, { config, cache: cache({ ap1: 40, ap2: 20, ap3: 95, ap4: 0 }) })
+    assert.equal(res.to, 'ap1')
+    // nobody chosen has room: no fallback to a profile that was left out
+    res = await autoCheckAndSwap(tmpHome, { config, cache: cache({ ap1: 80, ap2: 50, ap3: 95, ap4: 0 }) })
+    assert.deepEqual([res.swapped, res.reason], [false, 'no_candidate'])
+    // auto-return does not bring back a profile that was left out
+    res = await autoCheckAndSwap(tmpHome, { config: { ...config, autoReturn: true, primaryProfile: 'ap4' }, cache: cache({ ap1: 10, ap2: 0, ap3: 0, ap4: 0 }) })
+    assert.equal(res.swapped, false)
+
+    // CLI: own %, a shared trailing %, `all`; bad input is refused and changes nothing
+    const saved = () => loadAutoSwitchConfig(tmpHome).profiles
+    assert.equal(await runCli(['auto', 'profiles', 'ap1:10,ap2:20%,ap3'], tmpHome), 0)
+    assert.deepEqual(saved(), { ap1: 10, ap2: 20, ap3: null })
+    for (const bad of ['ap1:', 'ap1:100', 'ap1:-5', 'ap1:abc', 'ap1:1:2', 'nobody:10']) {
+      assert.equal(await runCli(['auto', 'profiles', bad], tmpHome), 1, bad)
+    }
+    assert.deepEqual(saved(), { ap1: 10, ap2: 20, ap3: null })
+    assert.equal(await runCli(['auto', 'profiles', 'ap1,ap2:30', 'ap3', '15'], tmpHome), 0)
+    assert.deepEqual(saved(), { ap1: 15, ap2: 30, ap3: 15 })
+    assert.equal(settingsList(tmpHome).find(r => r.key === 'auto.profiles').value, 'ap1:15,ap2:30,ap3:15')
+
+    // a rename keeps the choice; other settings do not wipe it
+    renameProfile(tmpHome, 'ap2', 'ap2new')
+    setSetting(tmpHome, 'auto.threshold', '90')
+    assert.deepEqual(saved(), { ap1: 15, ap2new: 30, ap3: 15 })
+    assert.equal(await runCli(['auto', 'profiles', 'all'], tmpHome), 0)
+    assert.equal(saved(), null)
+  })
+
   test('auto forecast: switches when the burn rate reaches the threshold within N minutes, not on stale readings', async () => {
     for (const n of ['f1', 'f2']) {
       login(tmpHome, n, `tok-${n}`)

@@ -853,6 +853,12 @@ export function importConfig(home, cfg) {
     if (pct(a.safeguardThreshold)) picked.safeguardThreshold = a.safeguardThreshold
     if (a.pool === null || typeof a.pool === 'string') picked.pool = a.pool
     if (Array.isArray(cfg.autoSwitch.order)) picked.order = cfg.autoSwitch.order.filter(exists)
+    if (a.profiles === null) picked.profiles = null
+    else if (a.profiles) {
+      // none of them on this machine: keep what is set here rather than opening auto-switch to every profile
+      const known = cleanAutoProfiles(Object.fromEntries(Object.entries(a.profiles).filter(([n]) => exists(n))))
+      if (known) picked.profiles = known
+    }
     if (exists(cfg.autoSwitch.primaryProfile)) picked.primaryProfile = cfg.autoSwitch.primaryProfile
     saveAutoSwitchConfig(home, { ...loadAutoSwitchConfig(home), ...picked })
     out.autoSwitch = true
@@ -1322,6 +1328,7 @@ function remapProfileState(home, from, to) {
   editStateFile(state('.auto-switch.json'), c => ({
     ...c,
     ...(Array.isArray(c.order) ? { order: c.order.map(swap) } : {}),
+    ...(c.profiles && typeof c.profiles === 'object' ? { profiles: swapKeys(c.profiles) } : {}),
     ...(c.primaryProfile ? { primaryProfile: swap(c.primaryProfile) } : {}),
   }))
   for (const f of fs.readdirSync(dir).filter(f => /^\.stint(-[^.]+)?\.json$/.test(f))) editStateFile(state(f), t => ({ ...t, profile: swap(t.profile) }))
@@ -2061,6 +2068,23 @@ export function autoSwitchConfigFile(home) {
   return path.join(profilesDir(home), '.auto-switch.json')
 }
 
+// `auto profiles`: { name: % of the 5h quota left at which to switch away, or null for the shared threshold }. null = every profile.
+function cleanAutoProfiles(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  const rows = Object.entries(v).filter(([n]) => NAME_RE.test(n)).map(([n, left]) => [n, validLeft(left) ? left : null])
+  return rows.length ? Object.fromEntries(rows) : null
+}
+
+const validLeft = n => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 99
+
+const isAutoProfile = (config, name) => !config.profiles || Object.hasOwn(config.profiles, name)
+
+// the 5h % used at which auto-switch leaves `name` (and will not pick it): its own "% left", else the shared threshold
+export function autoLimit(config, name) {
+  const left = config.profiles && Object.hasOwn(config.profiles, name) ? config.profiles[name] : null
+  return left === null ? config.threshold : 100 - left
+}
+
 export function loadAutoSwitchConfig(home) {
   const f = autoSwitchConfigFile(home)
   try {
@@ -2070,6 +2094,7 @@ export function loadAutoSwitchConfig(home) {
         enabled: parsed.enabled !== false,
         threshold: typeof parsed.threshold === 'number' ? parsed.threshold : 95,
         order: Array.isArray(parsed.order) ? parsed.order : [],
+        profiles: cleanAutoProfiles(parsed.profiles),
         pool: typeof parsed.pool === 'string' && parsed.pool !== 'all' ? parsed.pool : null,
         autoReturn: parsed.autoReturn === true,
         primaryProfile: typeof parsed.primaryProfile === 'string' ? parsed.primaryProfile : null,
@@ -2091,6 +2116,7 @@ export function loadAutoSwitchConfig(home) {
     enabled: true,
     threshold: 95,
     order: [],
+    profiles: null,
     pool: null,
     autoReturn: false,
     primaryProfile: null,
@@ -2776,7 +2802,7 @@ export function findNextProfile(home, options = {}) {
   const candidates = []
   for (const name of allProfiles) {
     if (name === cur) continue
-    if (disabled.includes(name)) continue
+    if (disabled.includes(name) || !isAutoProfile(config, name)) continue
 
     const hit = cacheHit(home, cache, name)
     let hasApiKey = false
@@ -2799,9 +2825,10 @@ export function findNextProfile(home, options = {}) {
       continue
     }
 
-    if (isExhausted(hit, config)) continue
+    if (isExhausted(hit, config, name)) continue
 
-    const util = limitPct(hit, LABEL_5H)
+    // distance to its own limit: with one shared threshold this orders by plain usage
+    const util = limitPct(hit, LABEL_5H) - autoLimit(config, name)
     const resetTime = parseResetTime(hit, findLimit(hit, LABEL_5H))
     candidates.push({ name, util, resetTime, rank: hasApiKey ? 2 : unknown ? 1 : 0 })
   }
@@ -2845,9 +2872,9 @@ export function findNextProfile(home, options = {}) {
   return candidates[0].name
 }
 
-function isExhausted(hit, config) {
+function isExhausted(hit, config, name) {
   return (
-    limitPct(hit, LABEL_5H) >= config.threshold ||
+    limitPct(hit, LABEL_5H) >= autoLimit(config, name) ||
     Boolean(config.safeguardThreshold && limitPct(hit, LABEL_7D) >= config.safeguardThreshold)
   )
 }
@@ -2934,7 +2961,7 @@ export function checkSchedule(home, config = loadAutoSwitchConfig(home), cache =
   // a 429 on the target is a polling limit, not an exhausted quota: leave the rule unapplied so a later prompt retries
   if (target !== cur && profileExists(home, target) && isRateLimited(hit)) return null
   const markApplied = () => atomicWrite(scheduleFile(home), JSON.stringify({ ...sched, applied: active.key }, null, 2))
-  if (target === cur || !profileExists(home, target) || isExhausted(hit, config)) {
+  if (target === cur || !profileExists(home, target) || isExhausted(hit, config, target)) {
     markApplied()
     return null
   }
@@ -3037,7 +3064,7 @@ async function autoCheckAndSwapNow(home, options = {}) {
   const branchBound = getBoundBranchProfile(home, process.cwd())
   if (branchBound && branchBound.profile !== cur) await refresh([branchBound.profile])
   const boundHit = branchBound ? cacheHit(home, cache, branchBound.profile) : {}
-  const boundUsable = branchBound && !isRateLimited(boundHit) && !isExhausted(boundHit, config) && !loginRejected(home, branchBound.profile, boundHit)
+  const boundUsable = branchBound && !isRateLimited(boundHit) && !isExhausted(boundHit, config, branchBound.profile) && !loginRejected(home, branchBound.profile, boundHit)
   if (boundUsable && branchBound.profile !== cur) {
     swapProfile(home, branchBound.profile, {
       type: 'project',
@@ -3071,7 +3098,8 @@ async function autoCheckAndSwapNow(home, options = {}) {
 
     if (
       !isRateLimited(priHit) &&
-      !isExhausted(priHit, config) &&
+      !isExhausted(priHit, config, config.primaryProfile) &&
+      isAutoProfile(config, config.primaryProfile) &&
       !loadDisabledProfiles(home).includes(config.primaryProfile) &&
       !loginRejected(home, config.primaryProfile, priHit)
     ) {
@@ -3090,20 +3118,21 @@ async function autoCheckAndSwapNow(home, options = {}) {
         from: cur,
         to: config.primaryProfile,
         util: priUtil,
-        threshold: config.threshold,
+        threshold: autoLimit(config, config.primaryProfile),
         isAutoReturn: true,
       }
     }
   }
 
   const hit = cacheHit(home, cache, cur)
+  const limit = autoLimit(config, cur)
   const util = limitPct(hit, LABEL_5H)
   const util7d = limitPct(hit, LABEL_7D)
   const isSafeguardTriggered = Boolean(config.safeguardThreshold && util7d >= config.safeguardThreshold)
 
   // per-stint quota: each profile may use `step`% of its 5h window from when it became current, then the next one takes
   // over, round and round. A swap by any other path starts a new stint here; a window reset (lower %) restarts it.
-  if (config.step && findLimit(hit, LABEL_5H) && util < config.threshold && !isSafeguardTriggered) {
+  if (config.step && findLimit(hit, LABEL_5H) && util < limit && !isSafeguardTriggered) {
     const stint = loadStint(home)
     const reset = windowReset(hit)
     // a reset time that wobbles by a few seconds across a minute boundary is the same window, not a new one
@@ -3122,26 +3151,26 @@ async function autoCheckAndSwapNow(home, options = {}) {
         const nextHit = cacheHit(home, cache, next)
         if (findLimit(nextHit, LABEL_5H)) saveStint(home, next, limitPct(nextHit, LABEL_5H), windowReset(nextHit))
         sendNotification(home, 'claude-swap', `Đã chuyển sang '${next}' (${reasonText})`)
-        return { swapped: true, from: cur, to: next, util, threshold: config.threshold, reason: reasonText, isStep: true }
+        return { swapped: true, from: cur, to: next, util, threshold: limit, reason: reasonText, isStep: true }
       }
     }
   }
   // `forecast`: the burn rate says the threshold is reached within that many minutes. A reading older than the forecast's
   // stale limit is not trusted. ponytail: no cooldown, so a profile whose own forecast is also due can be swapped back to.
-  const forecastDue = config.forecast && util < config.threshold && !isSafeguardTriggered
-    ? calculateForecast(home, cur, config.threshold)
+  const forecastDue = config.forecast && util < limit && !isSafeguardTriggered
+    ? calculateForecast(home, cur, limit)
     : null
   const dueSoon = forecastDue && forecastDue.hasData && !forecastDue.stale && forecastDue.minutesUntilThreshold <= config.forecast
   // retry_at is a 429 from the usage endpoint (polling limit), not the account's quota: judge by the last known numbers
-  if (util >= config.threshold || isSafeguardTriggered || dueSoon) {
+  if (util >= limit || isSafeguardTriggered || dueSoon) {
     await refresh(listProfiles(home)) // choosing a replacement needs everyone's numbers
     const next = findNextProfile(home, { config, cache })
     if (next && next !== cur) {
       const reasonText = isSafeguardTriggered
         ? `Mức dùng 7 ngày ${util7d}% >= ngưỡng bảo vệ ${config.safeguardThreshold}%`
         : dueSoon
-          ? `Dự báo chạm ngưỡng ${config.threshold}% trong ~${forecastDue.minutesUntilThreshold} phút (dưới ${config.forecast} phút)`
-          : `Mức dùng ${util}% >= ngưỡng ${config.threshold}%`
+          ? `Dự báo chạm ngưỡng ${limit}% trong ~${forecastDue.minutesUntilThreshold} phút (dưới ${config.forecast} phút)`
+          : `Mức dùng ${util}% >= ngưỡng ${limit}%`
       swapProfile(home, next, {
         type: 'auto',
         reason: reasonText,
@@ -3153,7 +3182,7 @@ async function autoCheckAndSwapNow(home, options = {}) {
         from: cur,
         to: next,
         util,
-        threshold: config.threshold,
+        threshold: limit,
         reason: reasonText,
         safeguardTriggered: isSafeguardTriggered,
       }
@@ -3163,8 +3192,8 @@ async function autoCheckAndSwapNow(home, options = {}) {
       reason: 'no_candidate',
       current: cur,
       util,
-      threshold: config.threshold,
-      forecast: Boolean(dueSoon) && util < config.threshold && !isSafeguardTriggered,
+      threshold: limit,
+      forecast: Boolean(dueSoon) && util < limit && !isSafeguardTriggered,
     }
   }
 
@@ -3173,7 +3202,7 @@ async function autoCheckAndSwapNow(home, options = {}) {
     reason: 'below_threshold',
     current: cur,
     util,
-    threshold: config.threshold,
+    threshold: limit,
   }
 }
 
@@ -3413,6 +3442,7 @@ export function importEncryptedProfiles(home, sourcePath, password, overwrite = 
       })
     )
     clean.order = clean.order.filter(n => profileExists(home, n))
+    clean.profiles = cleanAutoProfiles(auto.profiles)
     if (clean.primaryProfile && !profileExists(home, clean.primaryProfile)) clean.primaryProfile = null
     saveAutoSwitchConfig(home, clean)
     result.config.push('auto-switch')
@@ -3848,7 +3878,7 @@ function paceNote(pace) {
 export function forecastWarning(home, withinMinutes = 30) {
   const cur = currentProfile(home)
   if (!cur) return ''
-  const f = calculateForecast(home, cur, loadAutoSwitchConfig(home).threshold)
+  const f = calculateForecast(home, cur, autoLimit(loadAutoSwitchConfig(home), cur))
   return f.hasData && f.trend === 'increasing' && !f.stale && f.minutesUntilThreshold <= withinMinutes
     ? `⚠ 5h ~${Math.max(f.minutesUntilThreshold, 0)}p`
     : ''
@@ -5372,6 +5402,7 @@ function helpText(color, lang) {
       `  ${cmd('/profile auto on|off')}       Enable / disable auto-switch on limit`,
       `  ${cmd('/profile auto threshold <%>')} Set token % threshold to swap (default: 95%)`,
       `  ${cmd('/profile auto order <list>')} Set swap priority order (e.g. p1,p2)`,
+      `  ${cmd('/profile auto profiles')}     Only these profiles, each with its own % left (e.g. p1:10,p2:20 or p1,p2 10; all)`,
       `  ${cmd('/profile auto pool <tag>')}   Limit auto-switch to tagged pool`,
       `  ${cmd('/profile auto safeguard <%>')} 7-day safeguard threshold (default: 85%)`,
       `  ${cmd('/profile auto return on|off')} Auto return to primary profile when quota resets`,
@@ -5477,6 +5508,7 @@ function helpText(color, lang) {
     `  ${cmd('/profile auto on|off')}       Bật / tắt tự động chuyển khi vượt ngưỡng`,
     `  ${cmd('/profile auto threshold <%>')} Cài đặt ngưỡng % token để chuyển (mặc định: 95%)`,
     `  ${cmd('/profile auto order <ds>')}   Cài đặt danh sách ưu tiên switch (vd: p1,p2)`,
+    `  ${cmd('/profile auto profiles')}     Chỉ auto-switch giữa vài profile, % còn lại riêng hoặc chung (vd: p1:10,p2:20 hoặc p1,p2 10; all)`,
     `  ${cmd('/profile auto pool <tag>')}   Giới hạn auto-switch trong nhóm có tag`,
     `  ${cmd('/profile auto safeguard <%>')} Bảo vệ hạn mức 7 ngày (mặc định: 85%)`,
     `  ${cmd('/profile auto return on|off')} Tự động quay về profile chính khi hồi token`,
@@ -5556,6 +5588,29 @@ function pctSetting(v) {
   return n
 }
 
+// "T1:10,T2:20,T3": switch away from T1 with 10% of its 5h quota left, T2 with 20%, T3 at the shared threshold
+function parseAutoProfiles(home, v) {
+  const t = String(v ?? '').trim()
+  if (!t || t === 'all' || t === 'none') return null
+  return Object.fromEntries(
+    t.split(',').map(x => x.trim()).filter(Boolean).map(item => {
+      const [who, pct, ...rest] = item.split(':').map(x => x.trim())
+      const name = profileSetting(home, who)
+      if (pct === undefined) return [name, null]
+      const left = /^\d+(\.\d+)?%?$/.test(pct) ? parseFloat(pct) : NaN
+      if (!name || rest.length || !validLeft(left)) throw new SwapError(`'${item}' không hợp lệ. Dùng <profile>:<% còn lại>, % từ 0 đến 99 (vd: work:10).`)
+      return [name, left]
+    })
+  )
+}
+
+const formatAutoProfiles = cfg =>
+  cfg.profiles
+    ? `🎫 Chỉ auto-switch giữa: ${Object.keys(cfg.profiles).map(n => `${n} (đổi khi 5h còn ≤ ${+(100 - autoLimit(cfg, n)).toFixed(2)}%)`).join(', ')}`
+    : '🎫 Auto-switch dùng tất cả profile, cùng ngưỡng auto.threshold.'
+
+const autoProfilesText = profiles => Object.entries(profiles || {}).map(([n, left]) => (left === null ? n : `${n}:${left}`)).join(',')
+
 const patchAuto = (home, patch) => saveAutoSwitchConfig(home, { ...loadAutoSwitchConfig(home), ...patch })
 
 function profileSetting(home, v) {
@@ -5582,6 +5637,8 @@ const SETTINGS = [
   ['swap.risk', 'bool', 'Chặn đổi tay sang profile gần hết quota (5h/7d ≥ 80%) hoặc không có token (tắt: đổi luôn)', h => loadAutoSwitchConfig(h).risk, (h, v) => patchAuto(h, { risk: onOff(v) })],
   ['auto.return', 'bool', 'Tự quay về profile chính khi nó hồi quota', h => loadAutoSwitchConfig(h).autoReturn, (h, v) => patchAuto(h, { autoReturn: onOff(v) })],
   ['auto.primary', 'profile', 'Profile chính để quay về', h => loadAutoSwitchConfig(h).primaryProfile || '', (h, v) => patchAuto(h, { primaryProfile: profileSetting(h, v) })],
+  ['auto.profiles', 'profiles', 'Chỉ auto-switch giữa các profile này, đổi khi 5h còn ≤ % riêng của nó (không ghi % = theo auto.threshold, trống = tất cả)',
+    h => autoProfilesText(loadAutoSwitchConfig(h).profiles), (h, v) => patchAuto(h, { profiles: parseAutoProfiles(h, v) })],
   ['auto.pool', 'text', 'Chỉ chuyển trong nhóm có tag này (trống = tất cả)', h => loadAutoSwitchConfig(h).pool || '',
     (h, v) => patchAuto(h, { pool: String(v ?? '').trim() && v !== 'all' ? String(v).trim() : null })],
   ['auto.order', 'text', 'Thứ tự ưu tiên khi chuyển, cách nhau dấu phẩy', h => loadAutoSwitchConfig(h).order.join(','),
@@ -5607,7 +5664,7 @@ const SETTINGS = [
 export function settingsList(home) {
   return SETTINGS.map(([key, kind, desc, get]) => {
     const [type, list] = kind.split(':')
-    const choices = type === 'profile' ? ['', ...listProfiles(home)] : list ? list.split(',') : undefined
+    const choices = type === 'profile' ? ['', ...listProfiles(home)] : type === 'profiles' ? listProfiles(home) : list ? list.split(',') : undefined
     return { key, type: type === 'profile' ? 'choice' : type, ...(choices ? { choices } : {}), value: get(home), desc }
   })
 }
@@ -5637,7 +5694,7 @@ const SETTING_SGR = '38;5;173'
 // Single-codepoint emoji only: a VS16 one (⚙️, ↩️, 🏷️) is drawn one cell wide by some terminals and breaks the columns.
 const SETTING_ICONS = {
   'auto.enabled': '🤖', 'auto.threshold': '🎯', 'auto.safeguard': '🚧', 'auto.step': '🔂', 'auto.forecast': '🔮', 'auto.confirm': '🙋', 'swap.guard': '🔒', 'swap.risk': '🛑', 'auto.return': '🔁', 'auto.primary': '⭐',
-  'auto.pool': '👥', 'auto.order': '🔢', balance: '🔄', statusline: '📊', notify: '🔔', mask: '🙈', 'repair.auto': '🔧', 'update.auto': '⬆', lang: '🌐',
+  'auto.profiles': '🎫', 'auto.pool': '👥', 'auto.order': '🔢', balance: '🔄', statusline: '📊', notify: '🔔', mask: '🙈', 'repair.auto': '🔧', 'update.auto': '⬆', lang: '🌐',
 }
 
 export function overviewData(home) {
@@ -6383,6 +6440,7 @@ async function runCliInner(argv, home) {
           } else {
             console.log('📋 Quy tắc chọn: Tự động (Ưu tiên còn nhiều token hơn, thời gian reset 5h ngắn hơn)')
           }
+          if (cfg.profiles) console.log(formatAutoProfiles(cfg))
           if (cfg.pool) {
             console.log(`🏷️ Nhóm (pool): ${cfg.pool}`)
           }
@@ -6514,6 +6572,17 @@ async function runCliInner(argv, home) {
           return 0
         }
 
+        if (sub === 'profiles') {
+          // `T1,T2:20 10`: a last bare number is the % left for every profile that has none of its own
+          const words = filteredArgv.slice(2).join(' ').split(/[\s,]+/).filter(Boolean)
+          if (words.length) {
+            const shared = words.length > 1 && /^\d+(\.\d+)?%?$/.test(words.at(-1)) ? words.pop() : null
+            setSetting(home, 'auto.profiles', words.map(w => (shared && !w.includes(':') ? `${w}:${shared}` : w)).join(','))
+          }
+          console.log(formatAutoProfiles(loadAutoSwitchConfig(home)))
+          return 0
+        }
+
         if (sub === 'pool') {
           const val = filteredArgv[2]
           if (!val || val === 'all' || val === 'default' || val === 'none') {
@@ -6580,7 +6649,7 @@ async function runCliInner(argv, home) {
           return 0
         }
 
-        console.error(`❌ Lệnh auto không hợp lệ: ${sub}. Dùng: /profile auto [on|off|threshold <%>|order <ds>|pool <tag|all>|safeguard [on|off|<%>]|return [on|off]|primary <tên>|check]`)
+        console.error(`❌ Lệnh auto không hợp lệ: ${sub}. Dùng: /profile auto [on|off|threshold <%>|order <ds>|profiles <tên[:% còn lại],…|all> [<% còn lại>]|pool <tag|all>|safeguard [on|off|<%>]|return [on|off]|primary <tên>|check]`)
         return 1
       }
       case 'bind': {

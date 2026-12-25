@@ -766,6 +766,40 @@ test('/profile settings opens an editor; Save writes only the changed rows throu
   expect(calls.filter(c => c[0] === 'panel')).toEqual([])
 })
 
+test('/profile settings: auto.profiles ticks profiles and takes a % left for each', async ($, on) => {
+  const calls: string[][] = []
+  const settings = [{ key: 'auto.profiles', type: 'profiles', choices: ['work', 'home', 'spare'], value: 'work:10,gone:5', desc: 'pick' }]
+  const panel = { profile: 'work', email: 'w@x', profiles: 3, disabled: 0, rateLimited: false, stale: '', windows: [], settings, profileList: [], features: [] }
+  on('process.run', async (_$, { argv }) => {
+    calls.push(argv.slice(2))
+    return ok(argv[2] === 'panel' ? JSON.stringify(panel) : argv[2] === 'help' ? '🔀 x:\n  \x1b[1;33m/profile list\x1b[0m   List' : '✅ ok')
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [{ id: 'settings' }] }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  const save = async (ui: { press: (t: { key: string }) => Promise<unknown> }) => {
+    calls.length = 0
+    await ui.press({ key: 'settings-save' })
+    await new Promise(r => setTimeout(r, 30))
+    return calls.filter(c => c[0] === 'settings').map(c => c.slice(2, 4))
+  }
+
+  await $.command.run({ command: 'profile', args: 'settings' })
+  const mount = () => $.ui.mount({ plugin: 'profile-swap', surface: 'terminal', component: 'Pane', requestId: 'settings', props: { title: 'x', isFocused: true, bodyColumns: 120, placement: 'dock' } })
+  let ui = await mount()
+  await ui.press({ key: 'ap-on:home' })
+  await ui.unmount()
+  ui = await mount() // redraw: the ticked row now has its % box
+  await ui.input({ key: 'ap-pct:home', text: '20' })
+  // `gone` was deleted since: it is dropped, or the save would be refused
+  expect(await save(ui)).toEqual([['auto.profiles', 'work:10,home:20']])
+  await ui.press({ key: 'ap-on:work' })
+  expect(await save(ui)).toEqual([['auto.profiles', '']])
+  await ui.unmount()
+})
+
 test('/profile settings pane: profiles tab swaps and disables, features tab removes an item, commands tab lists the help', async ($, on) => {
   const calls: string[][] = []
   const panel = {

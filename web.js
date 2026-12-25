@@ -22,6 +22,7 @@ import {
   listModelAffinities,
   loadLanguage,
   setLanguage,
+  autoLimit,
   loadAutoSwitchConfig,
   loadUsageCache,
   profilesDir,
@@ -253,7 +254,7 @@ export function getDashboardData(home = os.homedir()) {
     aliases,
     swapHistory: loadSwapHistory(home),
     usageHistory,
-    forecast: Object.fromEntries(profiles.map(n => [n, calculateForecast(home, n, auto.threshold || 95, usageHistory)])),
+    forecast: Object.fromEntries(profiles.map(n => [n, calculateForecast(home, n, autoLimit(auto, n), usageHistory)])),
     weekly: Object.fromEntries(profiles.map(n => [n, weeklyPace(home, n, cache, usageHistory)])),
     recovered: recoveredProfiles(home, cache, cur),
     projectUsage: projectUsageTotals(home, 7),
@@ -448,6 +449,9 @@ export function renderDashboardHtml() {
     .setting-row .ft { font-weight: 600; color: #fff; font-family: var(--mono); font-size: 0.82rem; }
     .setting-row .fd, .fi-group .fd { font-size: 0.74rem; color: var(--text-muted); }
     .setting-row .form-control { min-width: 150px; }
+    .ap-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 3px 0; }
+    .ap-row label { white-space: nowrap; }
+    .setting-row .ap-row .form-control { min-width: 0; width: 110px; }
     .all-settings-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 18px; }
     .all-settings-grid .setting-row + .setting-row { border-top: none; }
     .all-settings-grid .setting-row { border-bottom: 1px solid #142542; border-radius: 0; }
@@ -1762,6 +1766,7 @@ export function renderDashboardHtml() {
       'swap.risk': 'Khi bật: lệnh đổi tay sang profile có quota 5 giờ hoặc 7 ngày từ 80% trở lên (chưa tới giờ reset) hoặc không có token đăng nhập bị chặn (cần --force). Tắt: đổi luôn. Không ảnh hưởng auto-switch.',
       'auto.return': 'Đang ở profile khác mà profile chính (auto.primary) đã hồi quota 5 giờ thì tự quay về profile chính.',
       'auto.primary': 'Profile "nhà" mà auto.return quay về. Để trống = tự động.',
+      'auto.profiles': 'Tick những profile được tham gia auto-switch. Ô bên cạnh là % quota 5 giờ CÒN LẠI để rời profile đó: 10 nghĩa là còn 10% thì đổi. Bỏ trống ô % thì theo auto.threshold. Không tick cái nào = dùng tất cả. Hạn mức 7 ngày vẫn theo auto.safeguard.',
       'auto.pool': 'Khi tự chuyển, chỉ chọn trong các profile mang tag này (gắn tag ở tab Tính năng). Trống hoặc "all" = mọi profile.',
       'auto.order': 'Tên các profile cách nhau dấu phẩy, vd: work,personal,backup. Auto-switch thử theo thứ tự này thay vì chọn profile ít dùng nhất. Bị bỏ qua khi bật cân bằng tải.',
       'balance': 'off: tắt. least-used: luôn chọn profile có % 5 giờ thấp nhất. round-robin: lần lượt sang profile kế tiếp theo tên. Khi bật, auto.order bị bỏ qua.',
@@ -1846,6 +1851,13 @@ export function renderDashboardHtml() {
           ctl = '<label class="form-switch"><input type="checkbox"' + attrs + (r.value ? ' checked' : '') + '><span class="switch-slider"></span><span>' + (r.value ? 'Bật' : 'Tắt') + '</span></label>';
         } else if (r.type === 'choice') {
           ctl = '<select class="form-control"' + attrs + '>' + (r.choices || []).map(c => '<option value="' + esc(c) + '"' + (String(r.value) === c ? ' selected' : '') + '>' + esc(c || '(không)') + '</option>').join('') + '</select>';
+        } else if (r.type === 'profiles') {
+          const picked = Object.fromEntries(String(r.value).split(',').filter(Boolean).map(x => x.split(':')));
+          ctl = '<div class="ap-list" data-i="' + i + '">' + (r.choices || []).map(n => {
+            const on = Object.hasOwn(picked, n);
+            return '<div class="ap-row"><label><input type="checkbox" data-name="' + esc(n) + '" onchange="setAutoProfiles(this)"' + (on ? ' checked' : '') + '> ' + esc(n) + '</label>' +
+              '<input class="form-control" type="number" min="0" max="99" step="any" placeholder="% còn lại" aria-label="% còn lại của ' + esc(n) + '" value="' + esc(on ? picked[n] || '' : '') + '" onchange="setAutoProfiles(this)"' + (on ? '' : ' disabled') + '></div>';
+          }).join('') + '</div>';
         } else {
           ctl = '<input class="form-control" type="' + (r.type === 'number' ? 'number' : 'text') + '" value="' + esc(r.value) + '" placeholder="—"' + attrs + '>';
         }
@@ -1878,6 +1890,15 @@ export function renderDashboardHtml() {
     function setSettingEl(el) {
       const r = appData.settingsList[Number(el.dataset.i)];
       cliToast(['settings', 'set', r.key, el.type === 'checkbox' ? (el.checked ? 'on' : 'off') : el.value.trim()]);
+    }
+
+    function setAutoProfiles(el) {
+      const list = el.closest('.ap-list');
+      const value = [...list.querySelectorAll('.ap-row')].flatMap(row => {
+        const [box, pct] = row.querySelectorAll('input');
+        return box.checked ? [box.dataset.name + (pct.value.trim() ? ':' + pct.value.trim() : '')] : [];
+      }).join(',');
+      cliToast(['settings', 'set', appData.settingsList[Number(list.dataset.i)].key, value]);
     }
 
     function removeItem(el) {

@@ -333,7 +333,7 @@ async function swapTo($: EngineInterface, name: string) {
 }
 
 // `/profile settings` editor: the rows swap.js reported, the edits not saved yet, and the last save's outcome
-type Setting = { key: string; type: 'bool' | 'number' | 'choice' | 'text'; choices?: string[]; value: boolean | number | string; desc: string }
+type Setting = { key: string; type: 'bool' | 'number' | 'choice' | 'profiles' | 'text'; choices?: string[]; value: boolean | number | string; desc: string }
 let settings: Setting[] = []
 let draft: Record<string, Setting['value']> = {}
 let settingsNote = ''
@@ -453,6 +453,10 @@ function edit($: EngineInterface, key: string, value: Setting['value']) {
   settingsNote = ''
   $.ui.invalidate('ui.render')
 }
+
+// `auto.profiles` as text ("T1:10,T2") <-> one row per profile; an empty % means the shared threshold
+const parsePicked = (text: string) => new Map(text.split(',').filter(Boolean).map(x => x.split(':')).map(([n, pct]) => [n!, pct ?? '']))
+const pickedText = (picked: Map<string, string>) => [...picked].map(([n, pct]) => (pct ? `${n}:${pct}` : n)).join(',')
 
 // every changed row goes through `settings set`, which validates it; a refused one stays in the draft with its error
 async function saveSettings($: EngineInterface) {
@@ -927,6 +931,32 @@ export const register: Register = on => {
           {settings.map(r => {
             const value = r.key in draft ? draft[r.key] : r.value
             const changed = r.key in draft && draft[r.key] !== r.value
+            if (r.type === 'profiles') {
+              const picked = parsePicked(String(value))
+              const put = (name: string, pct: string | null) => {
+                const next = parsePicked(String(r.key in draft ? draft[r.key] : r.value))
+                if (pct === null) next.delete(name)
+                else next.set(name, pct)
+                // only profiles that still exist: a deleted one would make the save fail
+                edit($, r.key, pickedText(new Map((r.choices || []).filter(n => next.has(n)).map(n => [n, next.get(n)!]))))
+              }
+              return (
+                <Box key={`row:${r.key}`} flexDirection="column">
+                  <Box>
+                    <Text color={changed ? 'yellow' : SETTING_COLOR} bold>{`${changed ? '* ' : '  '}${r.key.padEnd(width)}  `}</Text>
+                    <Text color={SETTING_COLOR}>{r.desc}</Text>
+                  </Box>
+                  {(r.choices || []).map(n => (
+                    <Box key={`ap:${n}`} hover={{ scope: `ap:${n}` }}>
+                      <Text>{' '.repeat(width + 4)}</Text>
+                      <Button key={`ap-on:${n}`} onPress={() => put(n, picked.has(n) ? null : '')}>{`${picked.has(n) ? '☑' : '☐'} ${n}`}</Button>
+                      {picked.has(n) ? <Text>{'  còn ≤ % '}</Text> : null}
+                      {picked.has(n) ? <Input key={`ap-pct:${n}`} value={picked.get(n)!} placeholder="theo ngưỡng chung" onInput={v => put(n, v.trim())} onSubmit={v => put(n, v.trim())} /> : null}
+                    </Box>
+                  ))}
+                </Box>
+              )
+            }
             const control =
               r.type === 'bool' ? (
                 <Button key={`set:${r.key}`} onPress={() => edit($, r.key, !value)}>

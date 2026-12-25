@@ -215,6 +215,7 @@ Phần này nghiêm túc hơn một chút, vì gõ sai lệnh thì không vui.
 | `/profile auto on` / `off` | Bật / tắt tự đổi tài khoản khi vượt ngưỡng. Bật lên rồi cứ code tiếp |
 | `/profile auto threshold <%>` | Bao nhiêu % thì đổi (mặc định `95%`) |
 | `/profile auto order <ds>` | Xếp hàng xem ai lên thay trước (vd: `work,personal,backup`) |
+| `/profile auto profiles <ds> [<%>]` | Chọn vài profile chạy auto-switch, kèm % quota 5h **còn lại** thì đổi. Mỗi profile một mức: `T1:10,T2:20`; chung một mức: `T1,T2,T3 10`; không ghi % thì theo `auto threshold`; `all` là dùng lại tất cả. Chọn bằng ô tick trong `/profile settings` và trên web cũng được |
 | `/profile auto pool <tag\|all>`| Chỉ đổi qua lại trong nhóm có tag |
 | `/profile auto safeguard [on\|off\|<%>]` | Không nhảy vào tài khoản đã gần cạn quota tuần (mặc định `85%`) |
 | `/profile auto step [<%>\|off]` | Hạn mức mỗi lượt: mỗi tài khoản dùng tối đa N% quota 5h (tính từ lúc được chuyển sang), rồi tự chuyển sang tài khoản kế tiếp theo `auto order` (hoặc theo tên), xoay vòng liên tục. Mỗi lần chuyển đều có thông báo trong Claude (và desktop nếu bật `notify`). Ví dụ: `/profile auto step 5`. |
@@ -373,6 +374,7 @@ Skill, agent, plugin, settings và memory nằm trong `~/.claude/` nên **không
 
 | Bản | Điểm chính |
 | --- | --- |
+| **0.14.0** | Chọn vài profile chạy auto-switch, mỗi profile một mức % quota 5h còn lại hoặc chung một mức: `/profile auto profiles`, ô tick trong `/profile settings` và trên web. |
 | **0.13.1** | Auto-switch kiểm quota cả theo nhịp mỗi phút, nên vẫn đổi khi chỉ có agent chạy nền. Tắt `swap.guard` thì mọi phiên đang mở đổi cùng lúc, không còn chờ nhau. |
 
 ## 🆕 Có gì mới ở dòng 0.11
