@@ -370,6 +370,7 @@ Skills, agents, plugins, settings and memory live in `~/.claude/` and **belong t
 
 | Version | Highlights |
 | --- | --- |
+| **0.15.0** | Set up auto-switch on the web: the Auto-switch card has a tick box per profile, one shared % or one each, and the reason a profile is skipped. `auto profiles all 10` sets one level for every profile. Fixes: unsaved edits on the web are kept, `balance least-used` picks the least used profile again, forecasts and the chart follow each profile's own limit. |
 | **0.14.0** | Pick which profiles auto-switch uses, each with its own % of 5h quota left, or one shared level: `/profile auto profiles`, tick boxes in `/profile settings` and on the web. |
 | **0.13.1** | Auto-switch also checks the quota every minute, so it switches while only background agents run. With `swap.guard` off, every open session moves at once instead of waiting for the others. |
 

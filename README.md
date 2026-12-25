@@ -374,6 +374,7 @@ Skill, agent, plugin, settings và memory nằm trong `~/.claude/` nên **không
 
 | Bản | Điểm chính |
 | --- | --- |
+| **0.15.0** | Thiết lập auto-switch ngay trên web: thẻ Auto-switch có ô tick profile, một mức % chung hoặc riêng, và lý do một profile bị bỏ qua. `auto profiles all 10` đặt cùng một mức cho mọi profile. Sửa: thay đổi chưa lưu trên web không còn bị mất, `balance least-used` lại chọn đúng profile dùng ít nhất, dự báo và biểu đồ theo mức riêng. |
 | **0.14.0** | Chọn vài profile chạy auto-switch, mỗi profile một mức % quota 5h còn lại hoặc chung một mức: `/profile auto profiles`, ô tick trong `/profile settings` và trên web. |
 | **0.13.1** | Auto-switch kiểm quota cả theo nhịp mỗi phút, nên vẫn đổi khi chỉ có agent chạy nền. Tắt `swap.guard` thì mọi phiên đang mở đổi cùng lúc, không còn chờ nhau. |
 
