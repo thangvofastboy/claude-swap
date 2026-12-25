@@ -1863,6 +1863,7 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
   for (const [a, p] of Object.entries(loadAliases(home))) (aliasNames[p] ||= []).push(a)
   const en = currentLang === 'en'
 
+  const auto = loadAutoSwitchConfig(home)
   const lapsed = lim => Boolean(lim?.[3]) && Date.parse(lim[3]) <= Date.now()
   // one quota window: "5h [████░░░░]  45% ⏳2h15m → 14:30", every part at a fixed width so rows line up
   // one quota window: a fixed-width head ("5h  [████░░░░]  45%") and the reset text, padded per column once every
@@ -1892,7 +1893,7 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
     const livePct = label => (lapsed(findLimit(hit, label)) ? 0 : limitPct(hit, label))
     const worst = Math.max(livePct(LABEL_5H), livePct(LABEL_7D))
     const login = loginState(home, n)
-    const fc = calculateForecast(home, n, autoLimit(loadAutoSwitchConfig(home), n), history)
+    const fc = calculateForecast(home, n, autoLimit(auto, n), history)
     const badges = []
     const plan = profilePlan(home, n)
     if (plan) badges.push(paint('1;36', `◆ ${plan.label}`))
@@ -2790,6 +2791,34 @@ function loginRejected(home, name, hit) {
   }
 }
 
+// Why auto-switch would not move to this profile right now ('' = it could): 'disabled', 'pool', 'login', 'expired' or
+// 'full'. Whether it is among `auto profiles` is the caller's question. Shared with the dashboard, which shows the reason.
+export function autoBlock(home, name, { config, cache, disabled, balance }) {
+  const hit = cacheHit(home, cache, name)
+  // the quota endpoint refuses a setup-token (user:inference only) with 403: usage unknown, not 0%
+  const unknown = /HTTP 403/.test(hit.note || '')
+  let hasApiKey = false
+  const why = () => {
+    if (disabled.includes(name)) return 'disabled'
+    try {
+      const profile = JSON.parse(fs.readFileSync(profilePath(home, name), 'utf-8'))
+      const tags = Array.isArray(profile.tags) ? profile.tags : []
+      const pools = [config.pool, balance.enabled ? balance.pool : null].filter(p => p && p !== 'all')
+      if (!pools.every(p => tags.includes(p))) return 'pool'
+      hasApiKey = Boolean(profile.claude_json?.primaryApiKey)
+      const oauth = JSON.parse(profile.credentials || '{}').claudeAiOauth || {}
+      if (!oauth.accessToken && !hasApiKey) return 'login'
+      // a rejected token (401, none, expired) would pass as 0% used; a network or 5xx failure keeps its last numbers
+      if (!hasApiKey && !unknown && /401|token/i.test(hit.note || '')) return 'login'
+      if (!hasApiKey && typeof oauth.expiresAt === 'number' && oauth.expiresAt / 1000 < Date.now() / 1000) return 'expired'
+    } catch {
+      return 'login'
+    }
+    return isExhausted(hit, config, name) ? 'full' : ''
+  }
+  return { block: why(), hit, rank: hasApiKey ? 2 : unknown ? 1 : 0 }
+}
+
 export function findNextProfile(home, options = {}) {
   const config = options.config || loadAutoSwitchConfig(home)
   const allProfiles = listProfiles(home)
@@ -2797,40 +2826,15 @@ export function findNextProfile(home, options = {}) {
   const cache = options.cache || loadUsageCache(home)
   const disabled = loadDisabledProfiles(home)
   const balance = options.balance || loadBalanceConfig(home)
-  const pools = [config.pool, balance.enabled ? balance.pool : null].filter(p => p && p !== 'all')
 
   const candidates = []
   for (const name of allProfiles) {
-    if (name === cur) continue
-    if (disabled.includes(name) || !isAutoProfile(config, name)) continue
-
-    const hit = cacheHit(home, cache, name)
-    let hasApiKey = false
-    // the quota endpoint refuses a setup-token (user:inference only) with 403: usage unknown, not 0%
-    const unknown = /HTTP 403/.test(hit.note || '')
-
-    try {
-      const profile = JSON.parse(fs.readFileSync(profilePath(home, name), 'utf-8'))
-      const tags = Array.isArray(profile.tags) ? profile.tags : []
-      if (!pools.every(p => tags.includes(p))) continue
-      hasApiKey = Boolean(profile.claude_json?.primaryApiKey)
-      const oauth = JSON.parse(profile.credentials || '{}').claudeAiOauth || {}
-      if (!oauth.accessToken && !hasApiKey) continue
-      // a rejected token (401, none, expired) would pass as 0% used; a network or 5xx failure keeps its last numbers
-      if (!hasApiKey && !unknown && /401|token/i.test(hit.note || '')) continue
-      if (!hasApiKey && typeof oauth.expiresAt === 'number' && oauth.expiresAt / 1000 < Date.now() / 1000) {
-        continue
-      }
-    } catch {
-      continue
-    }
-
-    if (isExhausted(hit, config, name)) continue
-
+    if (name === cur || !isAutoProfile(config, name)) continue
+    const { block, hit, rank } = autoBlock(home, name, { config, cache, disabled, balance })
+    if (block) continue
     // distance to its own limit: with one shared threshold this orders by plain usage. `least-used` means plain usage
     const util = limitPct(hit, LABEL_5H) - (balance.enabled ? 0 : autoLimit(config, name))
-    const resetTime = parseResetTime(hit, findLimit(hit, LABEL_5H))
-    candidates.push({ name, util, resetTime, rank: hasApiKey ? 2 : unknown ? 1 : 0 })
+    candidates.push({ name, util, resetTime: parseResetTime(hit, findLimit(hit, LABEL_5H)), rank })
   }
 
   if (candidates.length === 0) {
@@ -5590,7 +5594,7 @@ function pctSetting(v) {
 }
 
 // "T1:10,T2:20,T3": switch away from T1 with 10% of its 5h quota left, T2 with 20%, T3 at the shared threshold
-function parseAutoProfiles(home, v) {
+export function parseAutoProfiles(home, v) {
   const t = String(v ?? '').trim()
   if (!t || t === 'all' || t === 'none') return null
   const gone = deletedAutoProfiles(home)
@@ -5615,7 +5619,7 @@ const formatAutoProfiles = (home, cfg) =>
     ? `🎫 Chỉ auto-switch giữa: ${Object.keys(cfg.profiles).map(n => `${n} (${profileExists(home, n) ? `đổi khi 5h còn ≤ ${+(100 - autoLimit(cfg, n)).toFixed(2)}%` : 'đã xoá'})`).join(', ')}`
     : '🎫 Auto-switch dùng tất cả profile, cùng ngưỡng auto.threshold.'
 
-const autoProfilesText = profiles => Object.entries(profiles || {}).map(([n, left]) => (left === null ? n : `${n}:${left}`)).join(',')
+export const autoProfilesText = profiles => Object.entries(profiles || {}).map(([n, left]) => (left === null ? n : `${n}:${left}`)).join(',')
 
 const patchAuto = (home, patch) => saveAutoSwitchConfig(home, { ...loadAutoSwitchConfig(home), ...patch })
 

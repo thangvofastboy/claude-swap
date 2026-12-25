@@ -862,7 +862,7 @@ describe('swap.js core functionality', () => {
 
   test('audit: import-enc keeps the numeric auto settings whose default is null', async () => {
     auditSetup()
-    saveAutoSwitchConfig(tmpHome, { ...loadAutoSwitchConfig(tmpHome), step: 20, forecast: 30 })
+    saveAutoSwitchConfig(tmpHome, { ...loadAutoSwitchConfig(tmpHome), step: 20, forecast: 30, profiles: { a: 10 } })
     const file = path.join(tmpHome, 'b.enc')
     exportEncryptedProfiles(tmpHome, file, 'pw')
     const other = fs.mkdtempSync(path.join(os.tmpdir(), 'swap-imp-'))
@@ -870,6 +870,7 @@ describe('swap.js core functionality', () => {
       assert.equal(await runCli(['import-enc', file, '--password', 'pw'], other), 0)
       assert.equal(loadAutoSwitchConfig(other).step, 20)
       assert.equal(loadAutoSwitchConfig(other).forecast, 30)
+      assert.deepEqual(loadAutoSwitchConfig(other).profiles, { a: 10 })
     } finally {
       fs.rmSync(other, { recursive: true, force: true })
     }
@@ -2054,7 +2055,9 @@ describe('swap.js core functionality', () => {
       aliases: { al: 'vfa', bad: 'missing' },
       profiles: { vfa: { tags: ['t1'], note: 'imported' }, ghost: { note: 'x' } },
       disabled: ['vfa', 'ghost'],
+      autoSwitch: { profiles: { vfa: 25, ghost: 10 } },
     })
+    assert.deepEqual(loadAutoSwitchConfig(tmpHome).profiles, { vfa: 25 })
     assert.equal(r.aliases, 1)
     assert.equal(r.notes, 1)
     assert.deepEqual(getProfileTags(tmpHome, 'vfa'), ['t1'])
@@ -2517,6 +2520,11 @@ describe('swap.js core functionality', () => {
     swapProfile(tmpHome, 'sc-day') // a manual swap inside the window is left alone
     assert.equal(checkSchedule(tmpHome, config, {}, at(23)), null)
     assert.equal(currentProfile(tmpHome), 'sc-day')
+    // a target past its own limit is skipped, although it is far from the shared threshold
+    const half = { [`sc-night|${profileEmail(tmpHome, 'sc-night')}`]: { limits: [['5 giờ', 60, '']] } }
+    assert.equal(checkSchedule(tmpHome, { ...config, profiles: { 'sc-night': 50 } }, half, at(22, 30, 11)), null)
+    assert.deepEqual(checkSchedule(tmpHome, config, half, at(22, 30, 12)), { from: 'sc-day', to: 'sc-night' })
+    swapProfile(tmpHome, 'sc-day')
     renameProfile(tmpHome, 'sc-night', 'sc-late')
     assert.equal(loadSchedule(tmpHome).rules[0].profile, 'sc-late')
     removeScheduleRule(tmpHome, 'all')
@@ -2967,6 +2975,11 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     let res = await autoCheckAndSwap(tmpHome, { config, cache })
     assert.deepEqual([res.swapped, res.to], [true, 'f2'])
     assert.match(res.reason, /Dự báo chạm ngưỡng 95%/)
+
+    // within 6 minutes of 95%, but not of f1's own 99%
+    swapProfile(tmpHome, 'f1')
+    res = await autoCheckAndSwap(tmpHome, { config: { ...config, forecast: 6, profiles: { f1: 1, f2: null } }, cache })
+    assert.equal(res.swapped, false)
 
     // about 5 minutes away is not within 1 minute, and 0 (null) turns the check off
     swapProfile(tmpHome, 'f1')
@@ -3427,6 +3440,27 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     assert.equal(saved.safeguardThreshold, 70)
     assert.equal(saved.primaryProfile, 'web_a')
     assert.equal(saved.pool, null)
+    // who takes part, each with its own % left; a form without the field leaves the choice alone
+    const saveAuto = auto => fetch(`${dash.url}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify({ action: 'save_config', auto: { enabled: true, threshold: '90', safeguard: '70', primary: 'web_a', pool: 'all', ...auto } }),
+    })
+    assert.equal((await saveAuto({ profiles: { web_a: '12.5' } })).status, 200)
+    assert.deepEqual(loadAutoSwitchConfig(tmpHome).profiles, { web_a: 12.5 })
+    assert.equal((await saveAuto({})).status, 200)
+    assert.deepEqual(loadAutoSwitchConfig(tmpHome).profiles, { web_a: 12.5 })
+    // a refused % or name fails before any field is written
+    for (const profiles of [{ web_a: '100' }, { nobody: null }]) assert.equal((await saveAuto({ threshold: '55', profiles })).status, 500)
+    assert.equal(loadAutoSwitchConfig(tmpHome).threshold, 90)
+    assert.equal((await saveAuto({ profiles: null })).status, 200)
+    assert.equal(loadAutoSwitchConfig(tmpHome).profiles, null)
+    // the page says why a profile would be skipped
+    const blockOf = () => getDashboardData(tmpHome).profiles.find(p => p.name === 'web_a').autoBlock
+    assert.equal(blockOf(), '')
+    setSetting(tmpHome, 'auto.pool', 'team')
+    assert.equal(blockOf(), 'pool')
+    setSetting(tmpHome, 'auto.pool', 'all')
     // an empty number field is refused (it used to be stored as a null threshold), and no other key can be written
     const bad = await fetch(`${dash.url}/api/action`, {
       method: 'POST',

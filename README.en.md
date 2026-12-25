@@ -213,7 +213,7 @@ This part is a bit more serious, because typos in commands aren't fun.
 | `/profile auto on` / `off` | Switch accounts automatically past the threshold. Turn it on and keep coding |
 | `/profile auto threshold <%>` | Usage % that triggers a switch (default `95%`) |
 | `/profile auto order <list>` | Who steps in first (e.g. `work,personal,backup`) |
-| `/profile auto profiles <list> [<%>]` | Pick which profiles auto-switch uses, with the % of 5h quota **left** at which to leave each. One level each: `T1:10,T2:20`; one level for all: `T1,T2,T3 10`; no % follows `auto threshold`; `all 10` gives every profile 10%; `all` uses every profile again. Tick boxes in `/profile settings` and on the web do the same |
+| `/profile auto profiles <list> [<%>]` | Also on the web: the **Auto-switch** card in the settings tab. Pick which profiles auto-switch uses, with the % of 5h quota **left** at which to leave each. One level each: `T1:10,T2:20`; one level for all: `T1,T2,T3 10`; no % follows `auto threshold`; `all 10` gives every profile 10%; `all` uses every profile again. Tick boxes in `/profile settings` and on the web do the same |
 | `/profile auto pool <tag\|all>`| Only switch within a tagged group |
 | `/profile auto safeguard [on\|off\|<%>]` | Don't jump into an account that has nearly burned its weekly quota (default `85%`) |
 | `/profile auto step [<%>\|off]` | Per-stint quota: each account uses at most N% of its 5h quota (counted from when it was switched to), then rotates to the next account in `auto order` (or by name), round and round. Every switch shows a notice in Claude (and on the desktop with `notify` on). Example: `/profile auto step 5`. |

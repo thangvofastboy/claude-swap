@@ -22,7 +22,10 @@ import {
   listModelAffinities,
   loadLanguage,
   setLanguage,
+  autoBlock,
   autoLimit,
+  autoProfilesText,
+  parseAutoProfiles,
   loadAutoSwitchConfig,
   loadUsageCache,
   profilesDir,
@@ -203,6 +206,8 @@ export function getDashboardData(home = os.homedir()) {
   const masking = isMaskingEnabled(home)
   const aliases = loadAliases(home)
   const now = Date.now()
+  const auto = loadAutoSwitchConfig(home)
+  const balance = loadBalanceConfig(home)
 
   const profileCards = profiles.map(name => {
     const rawEmail = profileEmail(home, name)
@@ -224,6 +229,7 @@ export function getDashboardData(home = os.homedir()) {
       note: profileNote(home, name) || null,
       aliases: aliasList,
       disabled: disabled.includes(name),
+      autoBlock: autoBlock(home, name, { config: auto, cache, disabled, balance }).block, // why auto-switch would skip it
       quota5h: quota.util5h,
       quota7d: quota.util7d,
       cooldownSec,
@@ -237,13 +243,12 @@ export function getDashboardData(home = os.homedir()) {
     }
   })
 
-  const auto = loadAutoSwitchConfig(home)
   const usageHistory = loadUsageHistory(home)
   return {
     current: cur,
     profiles: profileCards,
     auto,
-    balance: loadBalanceConfig(home),
+    balance,
     // webhook URLs carry their own secret (bot token, signing path): the browser only sees the origin
     webhook: Object.fromEntries(Object.entries(loadWebhookConfig(home)).map(([k, v]) => [k, v ? maskUrl(v) : null])),
     budget: loadBudgetConfig(home),
@@ -449,9 +454,17 @@ export function renderDashboardHtml() {
     .setting-row .ft { font-weight: 600; color: #fff; font-family: var(--mono); font-size: 0.82rem; }
     .setting-row .fd, .fi-group .fd { font-size: 0.74rem; color: var(--text-muted); }
     .setting-row .form-control { min-width: 150px; }
-    .ap-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 3px 0; }
-    .ap-row label { white-space: nowrap; }
-    .setting-row .ap-row .form-control { min-width: 0; width: 110px; }
+    .ap-list { border: 1px solid var(--border); border-radius: 8px; max-height: 264px; overflow-y: auto; }
+    .ap-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 10px; }
+    .ap-row + .ap-row { border-top: 1px solid #142542; }
+    .ap-row label { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; cursor: pointer; font-size: 0.86rem; }
+    .ap-row input[type="checkbox"] { width: 16px; height: 16px; flex: none; accent-color: var(--accent-2); }
+    .ap-name { min-width: 0; overflow-wrap: anywhere; }
+    .ap-why { display: block; font-size: 0.74rem; color: var(--warning); }
+    .ap-row .form-control { width: 84px; flex: none; }
+    .ap-row.shared { background: rgba(110, 168, 255, 0.06); border-radius: 8px; }
+    .ap-sum { color: var(--text-muted); }
+    .btn.dirty { box-shadow: 0 0 0 2px var(--warning); }
     .all-settings-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 18px; }
     .all-settings-grid .setting-row + .setting-row { border-top: none; }
     .all-settings-grid .setting-row { border-bottom: 1px solid #142542; border-radius: 0; }
@@ -769,11 +782,11 @@ export function renderDashboardHtml() {
     <section id="tab-settings" class="tab-content scroll-y">
       <div class="section-bar">
         <h2>⚙️ Cấu hình nhanh</h2>
-        <button class="btn btn-sm" onclick="saveAllConfigs()">💾 Lưu cấu hình</button>
+        <button class="btn btn-sm" id="cfg-save" onclick="saveAllConfigs()" disabled>💾 Lưu cấu hình</button>
       </div>
       <div class="settings-layout">
         <!-- Auto switch config -->
-        <div class="card">
+        <div class="card" id="auto-card">
           <div class="card-head"><div>
             <div class="card-title"><span class="stat-ic c-violet">🤖</span>Auto-switch</div>
             <div class="card-desc">Tự chuyển tài khoản khi chạm ngưỡng quota hoặc bị 429.</div>
@@ -782,17 +795,23 @@ export function renderDashboardHtml() {
             <label class="form-switch">
               <input type="checkbox" id="cfg-auto-enabled">
               <span class="switch-slider"></span>
-              <span id="cfg-auto-enabled-label">Kiểm tra quota trước mỗi prompt</span> <button type="button" class="info-btn" data-help="auto.enabled" title="Giải thích auto.enabled" aria-label="Giải thích auto.enabled">ℹ</button>
+              <span id="cfg-auto-enabled-label">Tự chuyển profile khi chạm mức</span> <button type="button" class="info-btn" data-help="auto.enabled" title="Giải thích auto.enabled" aria-label="Giải thích auto.enabled">ℹ</button>
             </label>
             <div class="form-row2">
               <div class="form-group">
-                <label class="form-label">Ngưỡng 5 giờ (%) <button type="button" class="info-btn" data-help="auto.threshold" title="Giải thích auto.threshold" aria-label="Giải thích auto.threshold">ℹ</button></label>
-                <input type="number" id="cfg-auto-threshold" class="form-control" min="50" max="99" value="95">
+                <label class="form-label">Ngưỡng 5 giờ (% đã dùng) <button type="button" class="info-btn" data-help="auto.threshold" title="Giải thích auto.threshold" aria-label="Giải thích auto.threshold">ℹ</button></label>
+                <input type="number" id="cfg-auto-threshold" class="form-control" min="1" max="100" value="95">
               </div>
               <div class="form-group">
-                <label class="form-label">Bảo vệ 7 ngày (%) <button type="button" class="info-btn" data-help="auto.safeguard" title="Giải thích auto.safeguard" aria-label="Giải thích auto.safeguard">ℹ</button></label>
+                <label class="form-label">Bảo vệ 7 ngày (% đã dùng) <button type="button" class="info-btn" data-help="auto.safeguard" title="Giải thích auto.safeguard" aria-label="Giải thích auto.safeguard">ℹ</button></label>
                 <input type="number" id="cfg-auto-safeguard" class="form-control" min="0" max="99" value="0">
               </div>
+            </div>
+            <div class="form-group" id="cfg-ap" role="group" aria-labelledby="ap-title">
+              <div class="form-label" id="ap-title">Profile tham gia và % còn lại để đổi <button type="button" class="info-btn" data-help="auto.profiles" title="Giải thích auto.profiles" aria-label="Giải thích auto.profiles">ℹ</button></div>
+              <div class="ap-row shared"><label for="cfg-ap-all">Một % chung cho các profile đã tick</label><input class="form-control" id="cfg-ap-all" type="number" min="0" max="99" step="any" placeholder="%"></div>
+              <div class="ap-list" id="cfg-ap-list"></div>
+              <div class="form-hint ap-sum" id="cfg-ap-sum" aria-live="polite"></div>
             </div>
             <label class="form-switch">
               <input type="checkbox" id="cfg-auto-return">
@@ -1088,13 +1107,19 @@ export function renderDashboardHtml() {
       }
     }
 
+    // % used of the 5h window at which auto-switch leaves this profile: swap.js autoLimit
+    function limitOf(name) {
+      const left = (appData.auto.profiles || {})[name];
+      return left === undefined || left === null ? appData.auto.threshold : +(100 - left).toFixed(2);
+    }
+
     function renderDashboard() {
       document.getElementById('stat-current').innerText = appData.current || '(chưa chọn)';
       document.getElementById('side-current').innerText = appData.current || '(chưa chọn)';
       // green only while a profile is in use
       document.querySelectorAll('.pulse-dot').forEach(d => d.classList.toggle('idle', !appData.current));
       document.getElementById('stat-total').innerText = appData.profiles.length;
-      document.getElementById('stat-auto').innerText = appData.auto.enabled ? ('Bật (' + appData.auto.threshold + '%)') : 'Tắt';
+      document.getElementById('stat-auto').innerText = appData.auto.enabled ? ('Bật (' + limitOf(appData.current) + '%)') : 'Tắt';
       document.getElementById('stat-balance').innerText = appData.balance.enabled ? (appData.balance.mode) : 'Tắt';
 
       // One card per profile, kept across polls: only the numbers change in place, so the bars glide to their new
@@ -1278,7 +1303,9 @@ export function renderDashboardHtml() {
       if (t1 - t0 < 60000) { t0 -= 1800000; t1 += 1800000; }
       const X = t => L + (t - t0) / (t1 - t0) * (W - L - R);
       const Y = v => T + (1 - Math.min(100, Math.max(0, v)) / 100) * (H - T - B);
-      const limit = field === 'util5h' ? (appData.auto.threshold || 95) : (appData.auto.safeguardThreshold || 0);
+      // 5h: each profile leaves at its own limit, so several lines when they differ; 7d: the shared safeguard (0 = off)
+      const limits = field === 'util5h' ? [...new Set(series.map(s => limitOf(s.name)))] : [appData.auto.safeguardThreshold || 0];
+      const limit = limits.length === 1 ? limits[0] : 0;
       let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Mức dùng quota theo thời gian"><defs>';
       series.forEach((s, i) => {
         svg += '<linearGradient id="ug' + i + '" x1="0" x2="0" y1="0" y2="1"><stop offset="0" style="stop-color:' + s.color + ';stop-opacity:' + (series.length > 3 ? 0.12 : 0.24) + '"/><stop offset="1" style="stop-color:' + s.color + ';stop-opacity:0"/></linearGradient>';
@@ -1297,6 +1324,12 @@ export function renderDashboardHtml() {
       }
       if (limit) svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(limit) + '" y2="' + Y(limit) + '" stroke="#f87171" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="4 4"/>';
       if (limit) svg += '<text x="' + (W - R + 6) + '" y="' + (Y(limit) + 4) + '" style="fill:#fca5a5">' + (field === 'util5h' ? 'ngưỡng ' : 'safeguard ') + limit + '%</text>';
+      let ly = 0; // labels of close limits are pushed down, not drawn over each other
+      if (limits.length > 1) limits.sort((a, b) => b - a).forEach(v => {
+        ly = Math.max(ly + 14, Y(v) + 13);
+        svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#f87171" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="4 4"/>' +
+          '<text x="' + (L + 6) + '" y="' + ly + '" style="fill:#fca5a5">' + esc(series.filter(s => limitOf(s.name) === v).map(s => s.name).join(', ')) + ': ' + v + '%</text>';
+      });
       series.forEach((s, i) => {
         const xy = s.pts.map(p => [X(p.t), Y(p.v)]);
         const d = smoothPath(xy);
@@ -1756,13 +1789,13 @@ export function renderDashboardHtml() {
 
     // what each setting does, shown by the ⓘ button; the short line next to it comes from swap.js SETTINGS
     const HELP = {
-      'auto.enabled': 'Trước mỗi prompt, plugin kiểm tra quota của profile đang dùng. Khi chạm ngưỡng (auto.threshold) hoặc bị giới hạn 429, nó tự chuyển sang profile còn nhiều quota nhất. Tắt thì chỉ cảnh báo và gợi ý profile kế tiếp.',
+      'auto.enabled': 'Trước mỗi prompt và mỗi phút một lần, plugin kiểm tra quota của profile đang dùng. Khi chạm ngưỡng (auto.threshold) hoặc bị giới hạn 429, nó tự chuyển sang profile còn nhiều quota nhất. Tắt thì chỉ cảnh báo và gợi ý profile kế tiếp.',
       'auto.threshold': '% quota 5 giờ của profile hiện tại mà khi đạt tới thì tự chuyển. Ví dụ 95: dùng tới 95% rồi đổi. Thấp hơn thì đổi sớm và chừa dư cho profile đó; cao hơn thì tận dụng gần hết.',
       'auto.safeguard': 'Không chuyển sang profile có quota 7 ngày từ mức này trở lên, để khỏi đốt cạn hạn mức tuần của nó. 0 = không xét 7 ngày.',
       'auto.step': 'Luân phiên theo lượt: mỗi profile được dùng thêm N% quota 5 giờ (tính từ lúc bắt đầu lượt), rồi nhường cho profile kế tiếp theo auto.order hoặc theo tên. Giúp dàn đều mức dùng. Khi bật, auto-return tạm ngưng. 0 = tắt.',
       'auto.forecast': 'Dựa vào tốc độ tiêu thụ gần đây: nếu dự báo sẽ chạm ngưỡng trong N phút tới thì chuyển luôn, không đợi chạm. Số liệu cũ hơn 20 phút bị bỏ qua. 0 = tắt.',
       'auto.confirm': 'Mỗi lần auto-switch định đổi profile, Claude Code hỏi Có/Không trước. Chọn Không thì lần đổi đó được hoãn 15 phút.',
-      'swap.guard': 'Đổi tài khoản áp dụng cho mọi session Claude trên máy. Khi bật: nếu session khác vừa dùng profile hiện tại trong 15 phút qua, lệnh đổi tay bị chặn (cần --force) và có cảnh báo. Tắt: đổi luôn. Auto-switch thì luôn đợi.',
+      'swap.guard': 'Đổi tài khoản áp dụng cho mọi session Claude trên máy. Khi bật: nếu session khác vừa dùng profile hiện tại trong 15 phút qua, lệnh đổi tay bị chặn (cần --force) và có cảnh báo. Auto-switch cũng đợi. Tắt: đổi luôn, cả tay lẫn tự động.',
       'swap.risk': 'Khi bật: lệnh đổi tay sang profile có quota 5 giờ hoặc 7 ngày từ 80% trở lên (chưa tới giờ reset) hoặc không có token đăng nhập bị chặn (cần --force). Tắt: đổi luôn. Không ảnh hưởng auto-switch.',
       'auto.return': 'Đang ở profile khác mà profile chính (auto.primary) đã hồi quota 5 giờ thì tự quay về profile chính.',
       'auto.primary': 'Profile "nhà" mà auto.return quay về. Để trống = tự động.',
@@ -1806,6 +1839,7 @@ export function renderDashboardHtml() {
     let settingsKey = '';
     function renderSettings() {
       // the 5s poll must not wipe what the user is typing: redraw only when the stored settings change
+      showApReasons();
       const key = JSON.stringify([appData.auto, appData.balance, appData.webhook, appData.masking, (appData.profiles || []).map(p => p.name)]);
       if (key === settingsKey) return;
       settingsKey = key;
@@ -1814,6 +1848,10 @@ export function renderDashboardHtml() {
       document.getElementById('cfg-auto-safeguard').value = appData.auto.safeguardThreshold ?? 0;
       document.getElementById('cfg-auto-return').checked = Boolean(appData.auto.autoReturn);
       document.getElementById('cfg-auto-pool').value = appData.auto.pool || 'all';
+
+      renderApRows();
+      setDirty(false);
+      document.getElementById('cfg-save').disabled = false; // before the first load the form holds HTML defaults
 
       const primSel = document.getElementById('cfg-auto-primary');
       primSel.innerHTML = '<option value="">(Tự động)</option>';
@@ -1834,6 +1872,66 @@ export function renderDashboardHtml() {
       document.getElementById('cfg-masking').checked = Boolean(appData.masking);
     }
 
+    const AP_WHY = {
+      disabled: 'đang tắt auto-switch (bật ở tab Profiles)',
+      pool: 'không mang tag của nhóm đã đặt',
+      login: 'cần đăng nhập lại',
+      expired: 'token hết hạn',
+      full: 'đã chạm mức, chờ hồi quota',
+    };
+    // who takes part in auto-switch: names come from the profiles, plus chosen ones deleted since, so they can be unticked
+    function renderApRows() {
+      const picked = appData.auto.profiles || {};
+      const names = appData.profiles.map(p => p.name);
+      const row = (n, gone) => '<div class="ap-row" data-name="' + esc(n) + '"><label><input type="checkbox"' + (Object.hasOwn(picked, n) ? ' checked' : '') + '>' +
+        '<span class="ap-name">' + esc(n) + '<span class="ap-why">' + (gone ? 'đã xoá, bỏ tick để gỡ' : '') + '</span></span></label>' +
+        '<input class="form-control" type="number" min="0" max="99" step="any" aria-label="% còn lại để rời ' + esc(n) + '" value="' + esc(picked[n] ?? '') + '"></div>';
+      document.getElementById('cfg-ap-list').innerHTML = names.map(n => row(n, false)).join('') +
+        Object.keys(picked).filter(n => !names.includes(n)).map(n => row(n, true)).join('');
+      document.getElementById('cfg-ap-all').value = '';
+      showApReasons();
+      showApSummary();
+    }
+    // the reasons follow each poll; the rows themselves are only redrawn when the stored settings change
+    function showApReasons() {
+      const by = Object.fromEntries(appData.profiles.map(p => [p.name, p]));
+      document.querySelectorAll('#cfg-ap-list .ap-row[data-name]').forEach(r => {
+        const p = by[r.dataset.name];
+        if (p) r.querySelector('.ap-why').textContent = p.active ? '' : AP_WHY[p.autoBlock] || '';
+      });
+    }
+    // { name: % left | null } of the ticked rows; null when none is ticked (everyone takes part)
+    function readApRows() {
+      const rows = [...document.querySelectorAll('#cfg-ap-list .ap-row[data-name]')].filter(r => r.querySelector('[type="checkbox"]').checked);
+      return rows.length ? Object.fromEntries(rows.map(r => [r.dataset.name, r.querySelector('.form-control').value.trim() || null])) : null;
+    }
+    function showApSummary() {
+      const used = Number(document.getElementById('cfg-auto-threshold').value);
+      const shared = +(100 - used).toFixed(2);
+      document.querySelectorAll('#cfg-ap-list .form-control').forEach(i => { i.placeholder = String(shared); });
+      const n = Object.keys(readApRows() || {}).length;
+      document.getElementById('cfg-ap-sum').textContent = (n === 0 ? 'Chưa tick ai: auto-switch dùng tất cả profile.' : n === 1 ? 'Chỉ một profile được tick: khi nó chạm mức thì không có nơi để đổi sang.' : 'Chỉ đổi qua lại giữa ' + n + ' profile đã tick.') +
+        ' Số trong ô là % quota 5 giờ CÒN LẠI; ô trống = ' + shared + '% (theo ngưỡng ' + used + '% đã dùng).';
+    }
+    document.getElementById('cfg-ap').addEventListener('input', e => {
+      if (e.target.id === 'cfg-ap-all') {
+        document.querySelectorAll('#cfg-ap-list .ap-row[data-name]').forEach(r => { if (r.querySelector('[type="checkbox"]').checked) r.querySelector('.form-control').value = e.target.value; });
+      } else if (e.target.type === 'number' && e.target.value) {
+        e.target.closest('.ap-row').querySelector('[type="checkbox"]').checked = true; // a % typed for a profile means it takes part
+      }
+    });
+    function setDirty(on) {
+      const b = document.getElementById('cfg-save');
+      b.classList.toggle('dirty', on);
+      b.title = on ? 'Có thay đổi chưa lưu' : '';
+    }
+    // the instant-save list below has its own controls; everything else on this tab waits for the save button
+    document.getElementById('tab-settings').addEventListener('input', e => {
+      if (e.target.closest('#all-settings')) return;
+      setDirty(true);
+      showApSummary();
+    });
+
     // "Toàn bộ cài đặt" and "Cấu hình đang có": redrawn only when the data changes, so the 5s poll keeps what is being typed
     let allSettingsKey = '', featureItemsKey = '';
     function renderAllSettings() {
@@ -1843,6 +1941,10 @@ export function renderDashboardHtml() {
     }
 
     function renderSettingRows(key) {
+      // a save elsewhere in the list must not wipe the field being typed in: the next poll redraws
+      const at = document.activeElement;
+      const inside = at && at.closest('#all-settings') && at.dataset.i !== undefined;
+      if (inside && at.type !== 'checkbox' && at.defaultValue !== undefined && at.value !== at.defaultValue) return;
       allSettingsKey = key;
       document.getElementById('all-settings').innerHTML = (appData.settingsList || []).map((r, i) => {
         const attrs = ' data-i="' + i + '" onchange="setSettingEl(this)"';
@@ -1852,17 +1954,13 @@ export function renderDashboardHtml() {
         } else if (r.type === 'choice') {
           ctl = '<select class="form-control"' + attrs + '>' + (r.choices || []).map(c => '<option value="' + esc(c) + '"' + (String(r.value) === c ? ' selected' : '') + '>' + esc(c || '(không)') + '</option>').join('') + '</select>';
         } else if (r.type === 'profiles') {
-          const picked = Object.fromEntries(String(r.value).split(',').filter(Boolean).map(x => x.split(':')));
-          ctl = '<div class="ap-list" data-i="' + i + '">' + (r.choices || []).map(n => {
-            const on = Object.hasOwn(picked, n);
-            return '<div class="ap-row"><label><input type="checkbox" data-name="' + esc(n) + '" onchange="setAutoProfiles(this)"' + (on ? ' checked' : '') + '> ' + esc(n) + ((r.gone || []).includes(n) ? ' (đã xoá)' : '') + '</label>' +
-              '<input class="form-control" type="number" min="0" max="99" step="any" placeholder="% còn lại" aria-label="% còn lại của ' + esc(n) + '" value="' + esc(on ? picked[n] || '' : '') + '" onchange="setAutoProfiles(this)"' + (on ? '' : ' disabled') + '></div>';
-          }).join('') + '</div>';
+          ctl = '<div class="fd">' + esc(r.value || 'tất cả') + '</div><button type="button" class="btn btn-secondary btn-sm" onclick="goAutoCard()">Chỉnh ở thẻ Auto-switch</button>';
         } else {
           ctl = '<input class="form-control" type="' + (r.type === 'number' ? 'number' : 'text') + '" value="' + esc(r.value) + '" placeholder="—"' + attrs + '>';
         }
         return '<div class="setting-row"><div><div class="ft">' + esc(r.key) + ' ' + infoBtn(r.key) + '</div><div class="fd">' + esc(r.desc) + '</div></div><div>' + ctl + '</div></div>';
       }).join('');
+      if (inside) document.querySelector('#all-settings [data-i="' + at.dataset.i + '"]').focus();
     }
 
     function renderFeatureItems(key) {
@@ -1889,16 +1987,13 @@ export function renderDashboardHtml() {
 
     function setSettingEl(el) {
       const r = appData.settingsList[Number(el.dataset.i)];
+      if (el.defaultValue !== undefined) el.defaultValue = el.value; // sent: no longer something being typed
       cliToast(['settings', 'set', r.key, el.type === 'checkbox' ? (el.checked ? 'on' : 'off') : el.value.trim()]);
     }
 
-    function setAutoProfiles(el) {
-      const list = el.closest('.ap-list');
-      const value = [...list.querySelectorAll('.ap-row')].flatMap(row => {
-        const [box, pct] = row.querySelectorAll('input');
-        return box.checked ? [box.dataset.name + (pct.value.trim() ? ':' + pct.value.trim() : '')] : [];
-      }).join(',');
-      cliToast(['settings', 'set', appData.settingsList[Number(list.dataset.i)].key, value]);
+    function goAutoCard() {
+      document.getElementById('auto-card').scrollIntoView({ block: 'start', behavior: 'smooth' });
+      document.querySelector('#cfg-ap-list input')?.focus({ preventScroll: true });
     }
 
     function removeItem(el) {
@@ -1969,8 +2064,9 @@ export function renderDashboardHtml() {
         action: 'save_config',
         auto: {
           enabled: document.getElementById('cfg-auto-enabled').checked,
-          threshold: parseInt(document.getElementById('cfg-auto-threshold').value, 10),
-          safeguard: parseInt(document.getElementById('cfg-auto-safeguard').value, 10),
+          threshold: document.getElementById('cfg-auto-threshold').value,
+          safeguard: document.getElementById('cfg-auto-safeguard').value,
+          profiles: readApRows(),
           autoReturn: document.getElementById('cfg-auto-return').checked,
           primary: document.getElementById('cfg-auto-primary').value || null,
           pool: document.getElementById('cfg-auto-pool').value || 'all'
@@ -2344,9 +2440,12 @@ export async function startWebDashboard(home = os.homedir(), options = {}) {
               if (a && typeof a.primary === 'string' && a.primary && !profileExists(home, a.primary)) {
                 throw new SwapError(`Profile '${a.primary}' không tồn tại.`)
               }
+              // `profiles` absent = leave the choice alone; parsed first, so a bad % or name fails before anything is written
+              const picked = a && a.profiles !== undefined ? autoProfilesText(parseAutoProfiles(home, autoProfilesText(a.profiles))) : null
               if (a) {
                 setSetting(home, 'auto.threshold', String(a.threshold))
                 setSetting(home, 'auto.safeguard', String(a.safeguard || 0))
+                if (picked !== null) setSetting(home, 'auto.profiles', picked)
                 setSetting(home, 'auto.primary', typeof a.primary === 'string' ? a.primary : '')
                 setSetting(home, 'auto.pool', typeof a.pool === 'string' ? a.pool : '')
               }
