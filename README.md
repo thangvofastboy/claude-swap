@@ -369,6 +369,12 @@ Skill, agent, plugin, settings và memory nằm trong `~/.claude/` nên **không
 
 ---
 
+## 🆕 Có gì mới ở dòng 0.13
+
+| Bản | Điểm chính |
+| --- | --- |
+| **0.13.1** | Auto-switch kiểm quota cả theo nhịp mỗi phút, nên vẫn đổi khi chỉ có agent chạy nền. Tắt `swap.guard` thì mọi phiên đang mở đổi cùng lúc, không còn chờ nhau. |
+
 ## 🆕 Có gì mới ở dòng 0.11
 
 | Bản | Điểm chính |

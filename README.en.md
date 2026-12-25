@@ -365,6 +365,12 @@ Skills, agents, plugins, settings and memory live in `~/.claude/` and **belong t
 
 ---
 
+## 🆕 What's new in 0.13
+
+| Version | Highlights |
+| --- | --- |
+| **0.13.1** | Auto-switch also checks the quota every minute, so it switches while only background agents run. With `swap.guard` off, every open session moves at once instead of waiting for the others. |
+
 ## 🆕 What's new in 0.11
 
 | Version | Highlights |
