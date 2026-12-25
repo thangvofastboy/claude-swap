@@ -138,6 +138,34 @@ test('prompt.submit automatically checks and switches profile if limit exceeded'
   await expectBand($, 'personal')
 })
 
+test('the minute tick checks the quota too, so a long turn or background agents still swap', async ($, on) => {
+  const calls: string[][] = []
+  const toasts: string[] = []
+  on('process.run', async (_$, { argv }) => {
+    calls.push(argv.slice(2))
+    if (argv[2] !== 'auto') return ok('')
+    const first = calls.filter(c => c[0] === 'auto').length === 1
+    return ok(`${first ? "[auto-swap] 🔀 Đã tự động chuyển từ 'work' sang 'personal' (96%).\n" : ''}[status] ${PERSONAL}\n`)
+  })
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', (_$, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+
+  on('command.register', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined })) // the test clock fires the tick again and again
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/proj' })
+  await new Promise(r => setTimeout(r, 50))
+
+  expect(calls.find(c => c[0] === 'auto')).toEqual(['auto', 'check']) // no --session: a tick is not a prompt, so an idle session never counts as live
+  expect(toasts).toEqual(["🔀 Đã tự động chuyển từ 'work' sang 'personal' (96%)."])
+  await expectBand($, 'personal')
+})
+
 test('auto.confirm: a pending automatic swap asks first; yes reruns the check with --yes, no is not asked again', async ($, on) => {
   const calls: string[][] = []
   const asked: string[] = []

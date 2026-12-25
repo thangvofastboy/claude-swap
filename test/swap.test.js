@@ -469,6 +469,24 @@ describe('swap.js core functionality', () => {
     assert.equal(currentProfile(tmpHome), 'candidate1')
   })
 
+  test('auto check moves every session with swap.guard off, and waits for the others with it on', async () => {
+    login(tmpHome, 'a', 'tok-a')
+    saveProfile(tmpHome, 'current')
+    login(tmpHome, 'b', 'tok-b')
+    saveProfile(tmpHome, 'spare')
+    swapProfile(tmpHome, 'current')
+    writeFreshCache(path.join(tmpHome, '.config', 'claude-cli-profiles', '.usage-cache.json'), {
+      'current|a@example.com': { limits: [['5 giờ', 96, '20:00']], resets_at_epoch: 1000 },
+      'spare|b@example.com': { limits: [['5 giờ', 10, '20:00']], resets_at_epoch: 2000 },
+    })
+    recordPresence(tmpHome, 'current', 'other-session')
+    await runCli(['auto', 'check', '--session', 'mine'], tmpHome)
+    assert.equal(currentProfile(tmpHome), 'current')
+    setSetting(tmpHome, 'swap.guard', 'off')
+    await runCli(['auto', 'check', '--session', 'mine'], tmpHome)
+    assert.equal(currentProfile(tmpHome), 'spare')
+  })
+
   test('auto-switch selects profile by rule: lower utilization, then earlier reset', async () => {
     login(tmpHome, 'a', 'tok-a')
     saveProfile(tmpHome, 'current')

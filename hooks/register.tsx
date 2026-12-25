@@ -285,6 +285,24 @@ async function refreshStatus($: EngineInterface) {
 const TICK_MS = 60_000
 let ticking = false
 
+// the auto-swap notice would otherwise show nowhere: the hook only reads the [status] line
+function showSwapNotice($: EngineInterface, out: string) {
+  const swapped = out.match(/^\[auto-swap\] (🔀 .*)$/m)
+  if (!swapped) return
+  $.ui.toast(swapped[1])
+  void reloadPanel($)
+}
+
+// The tick checks the quota as a prompt does: background agents and long turns spend it with no prompt sent.
+// No `--session`: a tick is not a prompt, and must not make an idle session count as live. `auto.confirm` waits for one.
+async function autoTick($: EngineInterface) {
+  const { stdout } = await runSwap($, ['auto', 'check'])
+  showSwapNotice($, stdout)
+  const line = stdout.match(/^\[status\] ?(.*)$/m)
+  if (!line) return refreshStatus($) // an isolated session (`/profile run`) checks nothing
+  if (line[1].trim() !== lastRaw) showStatus($, line[1].trim())
+}
+
 // `auto.confirm`: asks before an automatic swap. A "no" (or a dismissed dialog) keeps that same swap from asking again
 // for CONFIRM_SNOOZE_MS, or the dialog would come back on every prompt.
 const CONFIRM_SNOOZE_MS = 15 * 60_000
@@ -563,7 +581,7 @@ export const register: Register = on => {
     void refreshStatus($).catch(() => undefined)
     if (!ticking) {
       ticking = true
-      $.clock.every(TICK_MS, () => void refreshStatus($).catch(() => undefined))
+      $.clock.every(TICK_MS, () => void autoTick($).catch(() => undefined))
     }
 
     return next(e)
@@ -580,12 +598,7 @@ export const register: Register = on => {
       // `auto.confirm` on: the check found a swap and waits. The prompt waits too, so it goes out on the account chosen.
       const pending = out.match(/^\[auto-confirm\] (.*)$/m)
       if (pending && (await confirmSwap($, pending[1]))) out = await check('--yes')
-      // the auto-swap notice would otherwise show nowhere: the hook only reads the [status] line
-      const swapped = out.match(/^\[auto-swap\] (🔀 .*)$/m)
-      if (swapped) {
-        $.ui.toast(swapped[1])
-        void reloadPanel($)
-      }
+      showSwapNotice($, out)
       const presence = out.match(/^\[presence\] (.*)$/m)
       if (presence) $.ui.toast(presence[1])
       const line = out.match(/^\[status\] ?(.*)$/m)

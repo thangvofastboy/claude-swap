@@ -5578,7 +5578,7 @@ const SETTINGS = [
   ['auto.forecast', 'number', 'Chuyển khi dự báo chạm ngưỡng trong N phút (0 = tắt)', h => loadAutoSwitchConfig(h).forecast ?? 0,
     (h, v) => patchAuto(h, { forecast: Number(v) === 0 || v === 'off' || v === '' ? null : minutesSetting(v) })],
   ['auto.confirm', 'bool', 'Hỏi xác nhận trước mỗi lần tự đổi profile', h => loadAutoSwitchConfig(h).confirm, (h, v) => patchAuto(h, { confirm: onOff(v) })],
-  ['swap.guard', 'bool', 'Chặn đổi tay và cảnh báo khi phiên khác dùng cùng profile (tắt: đổi luôn, không cảnh báo)', h => loadAutoSwitchConfig(h).guard, (h, v) => patchAuto(h, { guard: onOff(v) })],
+  ['swap.guard', 'bool', 'Không đổi (tay lẫn tự động) khi phiên khác dùng cùng profile (tắt: đổi luôn cho mọi phiên, không cảnh báo)', h => loadAutoSwitchConfig(h).guard, (h, v) => patchAuto(h, { guard: onOff(v) })],
   ['swap.risk', 'bool', 'Chặn đổi tay sang profile gần hết quota (5h/7d ≥ 80%) hoặc không có token (tắt: đổi luôn)', h => loadAutoSwitchConfig(h).risk, (h, v) => patchAuto(h, { risk: onOff(v) })],
   ['auto.return', 'bool', 'Tự quay về profile chính khi nó hồi quota', h => loadAutoSwitchConfig(h).autoReturn, (h, v) => patchAuto(h, { autoReturn: onOff(v) })],
   ['auto.primary', 'profile', 'Profile chính để quay về', h => loadAutoSwitchConfig(h).primaryProfile || '', (h, v) => patchAuto(h, { primaryProfile: profileSetting(h, v) })],
@@ -6468,7 +6468,8 @@ async function runCliInner(argv, home) {
             const others = recordPresence(home, cur, sessionArg)
             if (others.length && cfg.guard) console.log(`[presence] ⚠ ${others.length + 1} phiên cùng dùng '${cur}': token có thể bị làm mới chồng chéo, nên dùng một phiên cho mỗi profile.`)
           }
-          const hold = cur ? liveSessionsOn(home, cur, sessionArg).length > 0 : false
+          // swap.guard off: the person wants every live session to move together
+          const hold = cfg.guard && cur ? liveSessionsOn(home, cur, sessionArg).length > 0 : false
           // `--yes`: the person confirmed the swap the last check reported (`auto.confirm`)
           let res
           try {
