@@ -973,6 +973,7 @@ export function renderDashboardHtml() {
             <h2>🤖 3. Cơ Chế Auto-Switch, Safeguard 7 Ngày & Cooldown</h2>
             <p>Hệ thống tự động kích hoạt kiểm tra hạn ngạch thông qua hook <span class="cmd-code">prompt.submit</span> trước khi gửi tin nhắn đến Claude Code:</p>
             <p>• <strong>Ngưỡng 5 Giờ:</strong> Khi token 5h chạm ngưỡng cài đặt (mặc định 95%), hệ thống tự động tìm tài khoản khác có hạn ngạch dồi dào nhất.</p>
+            <p>• <strong>Chọn profile tham gia:</strong> Ở tab ⚙️ Cấu hình, thẻ Auto-switch, tick các profile được dùng và ghi % quota 5 giờ còn lại thì đổi: một mức chung hoặc mỗi profile một mức. Lệnh tương đương: <span class="cmd-code">/profile auto profiles T1:10,T2:20</span>.</p>
             <p>• <strong>Bảo vệ 7 Ngày (Safeguard):</strong> Ngăn chặn việc chuyển vào tài khoản sắp hết hạn ngạch tuần (mặc định 85%) để tránh bị gián đoạn công việc dài hạn.</p>
             <p>• <strong>Tự động quay về (Auto-Return):</strong> Khi tài khoản chính (Primary) đã qua thời gian cooldown và reset token, hệ thống sẽ tự động switch lại mà không cần thao tác tay.</p>
           </div>
@@ -1328,7 +1329,7 @@ export function renderDashboardHtml() {
       if (limits.length > 1) limits.sort((a, b) => b - a).forEach(v => {
         ly = Math.max(ly + 14, Y(v) + 13);
         svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#f87171" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="4 4"/>' +
-          '<text x="' + (L + 6) + '" y="' + ly + '" style="fill:#fca5a5">' + esc(series.filter(s => limitOf(s.name) === v).map(s => s.name).join(', ')) + ': ' + v + '%</text>';
+          '<text x="' + (L + 6) + '" y="' + ly + '" style="fill:#fca5a5;stroke:var(--card-bg);stroke-width:4px;paint-order:stroke">' + esc(series.filter(s => limitOf(s.name) === v).map(s => s.name).join(', ')) + ': ' + v + '%</text>';
       });
       series.forEach((s, i) => {
         const xy = s.pts.map(p => [X(p.t), Y(p.v)]);
@@ -1448,6 +1449,7 @@ export function renderDashboardHtml() {
       ).join('');
     }
 
+    let usageKey = '';
     function renderStats() {
       const hist = appData.swapHistory || [];
       const key = JSON.stringify([hist, appData.usageHistory, appData.forecast, appData.weekly, appData.recovered, appData.projectUsage, appData.auto, (appData.profiles || []).map(p => p.name)]);
@@ -1471,7 +1473,8 @@ export function renderDashboardHtml() {
         tile('Hay dùng nhất', top ? top[0] : '-', top ? top[1] + ' lần' : '', '⭐', 'c-pink') +
         ((appData.recovered || []).length ? tile('Đã hồi quota', appData.recovered.join(', '), 'dùng lại được', '✅', 'c-green') : '');
 
-      renderUsageChart();
+      const uKey = JSON.stringify([appData.usageHistory, appData.auto, appData.profiles.map(p => p.name)]);
+      if (uKey !== usageKey) { usageKey = uKey; renderUsageChart(); } // the forecast minutes tick: no reason to redraw the lines
       renderDailyChart(hist);
       renderDestChart(hist);
 
@@ -1836,12 +1839,12 @@ export function renderDashboardHtml() {
     document.addEventListener('keydown', e => { if (e.key === 'Escape') { document.getElementById('help-pop').classList.remove('show'); closeAddModal(); } });
     document.addEventListener('scroll', () => document.getElementById('help-pop').classList.remove('show'), true);
 
-    let settingsKey = '';
+    let settingsKey = '', dirty = false;
     function renderSettings() {
       // the 5s poll must not wipe what the user is typing: redraw only when the stored settings change
       showApReasons();
       const key = JSON.stringify([appData.auto, appData.balance, appData.webhook, appData.masking, (appData.profiles || []).map(p => p.name)]);
-      if (key === settingsKey) return;
+      if (key === settingsKey || dirty) return; // unsaved edits stay; the save button (or a reload) brings the stored ones back
       settingsKey = key;
       document.getElementById('cfg-auto-enabled').checked = Boolean(appData.auto.enabled);
       document.getElementById('cfg-auto-threshold').value = appData.auto.threshold || 95;
@@ -1909,18 +1912,20 @@ export function renderDashboardHtml() {
       const used = Number(document.getElementById('cfg-auto-threshold').value);
       const shared = +(100 - used).toFixed(2);
       document.querySelectorAll('#cfg-ap-list .form-control').forEach(i => { i.placeholder = String(shared); });
-      const n = Object.keys(readApRows() || {}).length;
-      document.getElementById('cfg-ap-sum').textContent = (n === 0 ? 'Chưa tick ai: auto-switch dùng tất cả profile.' : n === 1 ? 'Chỉ một profile được tick: khi nó chạm mức thì không có nơi để đổi sang.' : 'Chỉ đổi qua lại giữa ' + n + ' profile đã tick.') +
+      const n = Object.keys(readApRows() || {}).filter(name => appData.profiles.some(p => p.name === name)).length, none = !readApRows();
+      document.getElementById('cfg-ap-sum').textContent = (none ? 'Chưa tick ai: auto-switch dùng tất cả profile.' : n === 0 ? 'Các profile đã tick đều bị xoá: auto-switch không có nơi để đổi sang.' : n === 1 ? 'Chỉ một profile được tick: khi nó chạm mức thì không có nơi để đổi sang.' : 'Chỉ đổi qua lại giữa ' + n + ' profile đã tick.') +
         ' Số trong ô là % quota 5 giờ CÒN LẠI; ô trống = ' + shared + '% (theo ngưỡng ' + used + '% đã dùng).';
     }
     document.getElementById('cfg-ap').addEventListener('input', e => {
       if (e.target.id === 'cfg-ap-all') {
+        if (!e.target.value) return; // cleared: keep each profile's own %
         document.querySelectorAll('#cfg-ap-list .ap-row[data-name]').forEach(r => { if (r.querySelector('[type="checkbox"]').checked) r.querySelector('.form-control').value = e.target.value; });
       } else if (e.target.type === 'number' && e.target.value) {
         e.target.closest('.ap-row').querySelector('[type="checkbox"]').checked = true; // a % typed for a profile means it takes part
       }
     });
     function setDirty(on) {
+      dirty = on;
       const b = document.getElementById('cfg-save');
       b.classList.toggle('dirty', on);
       b.title = on ? 'Có thay đổi chưa lưu' : '';
@@ -1960,7 +1965,7 @@ export function renderDashboardHtml() {
         }
         return '<div class="setting-row"><div><div class="ft">' + esc(r.key) + ' ' + infoBtn(r.key) + '</div><div class="fd">' + esc(r.desc) + '</div></div><div>' + ctl + '</div></div>';
       }).join('');
-      if (inside) document.querySelector('#all-settings [data-i="' + at.dataset.i + '"]').focus();
+      if (inside) document.querySelector('#all-settings [data-i="' + at.dataset.i + '"]')?.focus();
     }
 
     function renderFeatureItems(key) {
@@ -2094,6 +2099,7 @@ export function renderDashboardHtml() {
         const data = await res.json();
         if (data.ok) {
           showToast('✓ Đã lưu toàn bộ cấu hình thành công!');
+          setDirty(false);
           settingsKey = ''; // redraw: typed webhook URLs leave the screen, the masked placeholder replaces them
           loadData();
         } else {

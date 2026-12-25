@@ -2976,9 +2976,9 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     assert.deepEqual([res.swapped, res.to], [true, 'f2'])
     assert.match(res.reason, /Dự báo chạm ngưỡng 95%/)
 
-    // within 6 minutes of 95%, but not of f1's own 99%
+    // 3 minutes from 95%, 7 from f1's own 99%
     swapProfile(tmpHome, 'f1')
-    res = await autoCheckAndSwap(tmpHome, { config: { ...config, forecast: 6, profiles: { f1: 1, f2: null } }, cache })
+    res = await autoCheckAndSwap(tmpHome, { config: { ...config, forecast: 5, profiles: { f1: 1, f2: null } }, cache })
     assert.equal(res.swapped, false)
 
     // about 5 minutes away is not within 1 minute, and 0 (null) turns the check off
