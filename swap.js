@@ -1892,7 +1892,7 @@ export function profileListReport(home, color = null, lang = null, opts = {}) {
     const livePct = label => (lapsed(findLimit(hit, label)) ? 0 : limitPct(hit, label))
     const worst = Math.max(livePct(LABEL_5H), livePct(LABEL_7D))
     const login = loginState(home, n)
-    const fc = calculateForecast(home, n, 95, history)
+    const fc = calculateForecast(home, n, autoLimit(loadAutoSwitchConfig(home), n), history)
     const badges = []
     const plan = profilePlan(home, n)
     if (plan) badges.push(paint('1;36', `◆ ${plan.label}`))
@@ -2827,8 +2827,8 @@ export function findNextProfile(home, options = {}) {
 
     if (isExhausted(hit, config, name)) continue
 
-    // distance to its own limit: with one shared threshold this orders by plain usage
-    const util = limitPct(hit, LABEL_5H) - autoLimit(config, name)
+    // distance to its own limit: with one shared threshold this orders by plain usage. `least-used` means plain usage
+    const util = limitPct(hit, LABEL_5H) - (balance.enabled ? 0 : autoLimit(config, name))
     const resetTime = parseResetTime(hit, findLimit(hit, LABEL_5H))
     candidates.push({ name, util, resetTime, rank: hasApiKey ? 2 : unknown ? 1 : 0 })
   }
@@ -3819,10 +3819,11 @@ export function calculateForecast(home, profileName, threshold = 95, history = l
 export function formatForecastReport(home, lang = null) {
   const currentLang = lang || loadLanguage(home)
   const profiles = listProfiles(home)
+  const auto = loadAutoSwitchConfig(home)
   if (profiles.length === 0) return currentLang === 'en' ? 'No profiles found.' : 'Chưa có profile nào.'
   const lines = [currentLang === 'en' ? '📈 Token Burn-Rate & Exhaustion Forecast (Quota Forecast):\n' : '📈 Dự báo tốc độ tiêu thụ Token & Cạn hạn mức (Quota Forecast):\n']
   for (const n of profiles) {
-    const f = calculateForecast(home, n)
+    const f = calculateForecast(home, n, autoLimit(auto, n))
     if (!f.hasData) {
       lines.push(`• ${n}: ${f.message}`)
     } else if (f.trend === 'increasing') {
@@ -5592,21 +5593,26 @@ function pctSetting(v) {
 function parseAutoProfiles(home, v) {
   const t = String(v ?? '').trim()
   if (!t || t === 'all' || t === 'none') return null
-  return Object.fromEntries(
-    t.split(',').map(x => x.trim()).filter(Boolean).map(item => {
-      const [who, pct, ...rest] = item.split(':').map(x => x.trim())
-      const name = profileSetting(home, who)
-      if (pct === undefined) return [name, null]
-      const left = /^\d+(\.\d+)?%?$/.test(pct) ? parseFloat(pct) : NaN
-      if (!name || rest.length || !validLeft(left)) throw new SwapError(`'${item}' không hợp lệ. Dùng <profile>:<% còn lại>, % từ 0 đến 99 (vd: work:10).`)
-      return [name, left]
-    })
-  )
+  const gone = deletedAutoProfiles(home)
+  const picked = new Map()
+  for (const item of t.split(',').map(x => x.trim()).filter(Boolean)) {
+    const [who, pct, ...rest] = item.split(':').map(x => x.trim())
+    // a chosen profile deleted since stays accepted, so the other rows can still be saved
+    const name = gone.includes(who) ? who : profileSetting(home, who)
+    const left = pct === undefined ? null : /^\d+(\.\d+)?%?$/.test(pct) ? parseFloat(pct) : NaN
+    if (!name || rest.length || (left !== null && !validLeft(left))) throw new SwapError(`'${item}' không hợp lệ. Dùng <profile>:<% còn lại>, % từ 0 đến 99 (vd: work:10).`)
+    if (picked.has(name)) throw new SwapError(`Profile '${name}' bị ghi hai lần.`)
+    picked.set(name, left)
+  }
+  if (!picked.size) throw new SwapError(`'${t}' không có profile nào. Dùng \`all\` để auto-switch dùng tất cả.`)
+  return Object.fromEntries(picked)
 }
 
-const formatAutoProfiles = cfg =>
+const deletedAutoProfiles = home => Object.keys(loadAutoSwitchConfig(home).profiles || {}).filter(n => !profileExists(home, n))
+
+const formatAutoProfiles = (home, cfg) =>
   cfg.profiles
-    ? `🎫 Chỉ auto-switch giữa: ${Object.keys(cfg.profiles).map(n => `${n} (đổi khi 5h còn ≤ ${+(100 - autoLimit(cfg, n)).toFixed(2)}%)`).join(', ')}`
+    ? `🎫 Chỉ auto-switch giữa: ${Object.keys(cfg.profiles).map(n => `${n} (${profileExists(home, n) ? `đổi khi 5h còn ≤ ${+(100 - autoLimit(cfg, n)).toFixed(2)}%` : 'đã xoá'})`).join(', ')}`
     : '🎫 Auto-switch dùng tất cả profile, cùng ngưỡng auto.threshold.'
 
 const autoProfilesText = profiles => Object.entries(profiles || {}).map(([n, left]) => (left === null ? n : `${n}:${left}`)).join(',')
@@ -5664,8 +5670,9 @@ const SETTINGS = [
 export function settingsList(home) {
   return SETTINGS.map(([key, kind, desc, get]) => {
     const [type, list] = kind.split(':')
-    const choices = type === 'profile' ? ['', ...listProfiles(home)] : type === 'profiles' ? listProfiles(home) : list ? list.split(',') : undefined
-    return { key, type: type === 'profile' ? 'choice' : type, ...(choices ? { choices } : {}), value: get(home), desc }
+    const gone = type === 'profiles' ? deletedAutoProfiles(home) : [] // chosen, then deleted: shown so it can be unticked
+    const choices = type === 'profile' ? ['', ...listProfiles(home)] : type === 'profiles' ? [...listProfiles(home), ...gone] : list ? list.split(',') : undefined
+    return { key, type: type === 'profile' ? 'choice' : type, ...(choices ? { choices } : {}), ...(gone.length ? { gone } : {}), value: get(home), desc }
   })
 }
 
@@ -6240,7 +6247,7 @@ async function runCliInner(argv, home) {
             await usageRows(home, fetchUsage)
           } catch {}
           name = findNextProfile(home)
-          if (!name) throw new SwapError('Không có profile nào phù hợp để chuyển (hết quota, bị tắt hoặc không có token).')
+          if (!name) throw new SwapError('Không có profile nào phù hợp để chuyển (hết quota, bị tắt, không có token hoặc nằm ngoài `auto profiles` / `auto pool`).')
           picked = true
           console.log(`🎯 Chọn '${name}' (phù hợp nhất lúc này)`)
         } else if (name === '-') {
@@ -6440,7 +6447,7 @@ async function runCliInner(argv, home) {
           } else {
             console.log('📋 Quy tắc chọn: Tự động (Ưu tiên còn nhiều token hơn, thời gian reset 5h ngắn hơn)')
           }
-          if (cfg.profiles) console.log(formatAutoProfiles(cfg))
+          if (cfg.profiles) console.log(formatAutoProfiles(home, cfg))
           if (cfg.pool) {
             console.log(`🏷️ Nhóm (pool): ${cfg.pool}`)
           }
@@ -6573,13 +6580,18 @@ async function runCliInner(argv, home) {
         }
 
         if (sub === 'profiles') {
-          // `T1,T2:20 10`: a last bare number is the % left for every profile that has none of its own
-          const words = filteredArgv.slice(2).join(' ').split(/[\s,]+/).filter(Boolean)
-          if (words.length) {
-            const shared = words.length > 1 && /^\d+(\.\d+)?%?$/.test(words.at(-1)) ? words.pop() : null
-            setSetting(home, 'auto.profiles', words.map(w => (shared && !w.includes(':') ? `${w}:${shared}` : w)).join(','))
+          // `T1,T2:20 10`: a last number after a space is the % left for every profile that has none of its own
+          const raw = filteredArgv.slice(2).join(' ').trim()
+          const shared = /[^\s,]\s+(\d+(?:\.\d+)?%?)$/.exec(raw)?.[1]
+          if (shared && listProfiles(home).includes(shared)) {
+            throw new SwapError(`'${shared}' vừa là tên profile vừa là số %. Ghi ${shared}% nếu là % còn lại, hoặc dùng dấu phẩy nếu là tên.`)
           }
-          console.log(formatAutoProfiles(loadAutoSwitchConfig(home)))
+          let words = (shared ? raw.slice(0, -shared.length) : raw).split(/[\s,]+/).filter(Boolean)
+          if (raw) {
+            if (shared && words.length === 1 && words[0] === 'all') words = listProfiles(home)
+            setSetting(home, 'auto.profiles', words.map(w => (shared && !w.includes(':') ? `${w}:${shared}` : w)).join(',') || raw)
+          }
+          console.log(formatAutoProfiles(home, loadAutoSwitchConfig(home)))
           return 0
         }
 

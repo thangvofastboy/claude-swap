@@ -333,7 +333,7 @@ async function swapTo($: EngineInterface, name: string) {
 }
 
 // `/profile settings` editor: the rows swap.js reported, the edits not saved yet, and the last save's outcome
-type Setting = { key: string; type: 'bool' | 'number' | 'choice' | 'profiles' | 'text'; choices?: string[]; value: boolean | number | string; desc: string }
+type Setting = { key: string; type: 'bool' | 'number' | 'choice' | 'profiles' | 'text'; choices?: string[]; gone?: string[]; value: boolean | number | string; desc: string }
 let settings: Setting[] = []
 let draft: Record<string, Setting['value']> = {}
 let settingsNote = ''
@@ -937,7 +937,7 @@ export const register: Register = on => {
                 const next = parsePicked(String(r.key in draft ? draft[r.key] : r.value))
                 if (pct === null) next.delete(name)
                 else next.set(name, pct)
-                // only profiles that still exist: a deleted one would make the save fail
+                // in the order of the rows
                 edit($, r.key, pickedText(new Map((r.choices || []).filter(n => next.has(n)).map(n => [n, next.get(n)!]))))
               }
               return (
@@ -949,7 +949,7 @@ export const register: Register = on => {
                   {(r.choices || []).map(n => (
                     <Box key={`ap:${n}`} hover={{ scope: `ap:${n}` }}>
                       <Text>{' '.repeat(width + 4)}</Text>
-                      <Button key={`ap-on:${n}`} onPress={() => put(n, picked.has(n) ? null : '')}>{`${picked.has(n) ? '☑' : '☐'} ${n}`}</Button>
+                      <Button key={`ap-on:${n}`} onPress={() => put(n, picked.has(n) ? null : '')}>{`${picked.has(n) ? '☑' : '☐'} ${n}${r.gone?.includes(n) ? ' (đã xoá)' : ''}`}</Button>
                       {picked.has(n) ? <Text>{'  còn ≤ % '}</Text> : null}
                       {picked.has(n) ? <Input key={`ap-pct:${n}`} value={picked.get(n)!} placeholder="theo ngưỡng chung" onInput={v => put(n, v.trim())} onSubmit={v => put(n, v.trim())} /> : null}
                     </Box>

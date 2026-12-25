@@ -1855,7 +1855,7 @@ export function renderDashboardHtml() {
           const picked = Object.fromEntries(String(r.value).split(',').filter(Boolean).map(x => x.split(':')));
           ctl = '<div class="ap-list" data-i="' + i + '">' + (r.choices || []).map(n => {
             const on = Object.hasOwn(picked, n);
-            return '<div class="ap-row"><label><input type="checkbox" data-name="' + esc(n) + '" onchange="setAutoProfiles(this)"' + (on ? ' checked' : '') + '> ' + esc(n) + '</label>' +
+            return '<div class="ap-row"><label><input type="checkbox" data-name="' + esc(n) + '" onchange="setAutoProfiles(this)"' + (on ? ' checked' : '') + '> ' + esc(n) + ((r.gone || []).includes(n) ? ' (đã xoá)' : '') + '</label>' +
               '<input class="form-control" type="number" min="0" max="99" step="any" placeholder="% còn lại" aria-label="% còn lại của ' + esc(n) + '" value="' + esc(on ? picked[n] || '' : '') + '" onchange="setAutoProfiles(this)"' + (on ? '' : ' disabled') + '></div>';
           }).join('') + '</div>';
         } else {

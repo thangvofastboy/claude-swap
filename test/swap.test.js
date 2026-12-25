@@ -2915,6 +2915,34 @@ else if (a[0] === '-i') { const m = fs.readFileSync(0, 'utf-8').match(/-s "([^"]
     assert.deepEqual(saved(), { ap1: 15, ap2: 30, ap3: 15 })
     assert.equal(settingsList(tmpHome).find(r => r.key === 'auto.profiles').value, 'ap1:15,ap2:30,ap3:15')
 
+    for (const bad of ['ap1,none', 'ap1:10,ap1:20', ',']) {
+      assert.equal(await runCli(['auto', 'profiles', bad], tmpHome), 1, bad)
+    }
+    assert.deepEqual(saved(), { ap1: 15, ap2: 30, ap3: 15 })
+    // a number after a comma is a profile name, after a space the shared %; both at once is refused
+    login(tmpHome, '7', 'tok-7')
+    saveProfile(tmpHome, '7')
+    assert.equal(await runCli(['auto', 'profiles', 'ap1,7'], tmpHome), 0)
+    assert.deepEqual(Object.entries(saved()).sort(), [['7', null], ['ap1', null]])
+    assert.equal(await runCli(['auto', 'profiles', 'ap1', '7'], tmpHome), 1)
+    assert.equal(await runCli(['auto', 'profiles', 'ap1', '7%'], tmpHome), 0)
+    assert.deepEqual(saved(), { ap1: 7 })
+    // `all <%>`: that % for every profile there is
+    assert.equal(await runCli(['auto', 'profiles', 'all', '10'], tmpHome), 0)
+    assert.deepEqual([saved().ap4, saved()['7']], [10, 10])
+    // a chosen profile deleted since is shown, and does not block saving the rest
+    setSetting(tmpHome, 'auto.profiles', 'ap1:15,7:20')
+    deleteProfile(tmpHome, '7')
+    const row = settingsList(tmpHome).find(r => r.key === 'auto.profiles')
+    assert.deepEqual([row.gone, row.choices.includes('7')], [['7'], true])
+    setSetting(tmpHome, 'auto.profiles', 'ap1:12,7:20')
+    assert.deepEqual(saved(), { ap1: 12, 7: 20 })
+    // least-used compares plain usage, whatever each profile's own limit
+    const lu = { config: { ...config, profiles: { ap2: 50, ap3: 5 } }, cache: cache({ ap1: 0, ap2: 20, ap3: 40 }) }
+    assert.equal(findNextProfile(tmpHome, { ...lu, balance: { enabled: true, mode: 'least-used' } }), 'ap2')
+    assert.equal(findNextProfile(tmpHome, { ...lu, balance: { enabled: false } }), 'ap3')
+    setSetting(tmpHome, 'auto.profiles', 'ap1:15,ap2:30,ap3:15')
+
     // a rename keeps the choice; other settings do not wipe it
     renameProfile(tmpHome, 'ap2', 'ap2new')
     setSetting(tmpHome, 'auto.threshold', '90')
